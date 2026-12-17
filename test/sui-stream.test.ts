@@ -1,0 +1,1247 @@
+/**
+ * Comprehensive unit + local Bun WebSocket E2E test suite for `@miraicloud/sdk/sui-stream`.
+ */
+
+import { describe, expect, test } from "bun:test";
+import { GrpcTypes } from "@mysten/sui/grpc";
+import { Duration, Effect, Exit, Layer, Redacted, Schedule, Scope, Stream } from "effect";
+import * as RootSdk from "../src/index.js";
+import {
+  type BlockVersion,
+  buildStreamUrl,
+  bytesToHex,
+  decodeBinaryFrame,
+  decodeSignedBlock,
+  decodeTextFrame,
+  DEFAULT_SUI_STREAM_ENDPOINT,
+  FLAG_HAS_TXS,
+  FLAG_ZSTD,
+  SuiStream,
+  SuiStreamClosedError,
+  SuiStreamConfig,
+  SuiStreamConnectionError,
+  type SuiStreamError,
+  type SuiStreamEvent,
+  SuiStreamServerError,
+  WIRE_VERSION,
+  ZstdDecompressor,
+} from "../src/sui-stream/index.js";
+
+// ---- Test binary & BCS encoders (matching sui-tree/consensus/core/src/block.rs & api/chains/sui/services/v1/sui-stream/src/wire.ts) ----
+
+const pushUleb128 = (out: number[], v: number): void => {
+  let n = v >>> 0;
+  while (n >= 0x80) {
+    out.push((n & 0x7f) | 0x80);
+    n >>>= 7;
+  }
+  out.push(n);
+};
+
+const pushU16LE = (out: number[], v: number): void => {
+  out.push(v & 0xff, (v >>> 8) & 0xff);
+};
+
+const pushU32LE = (out: number[], v: number): void => {
+  out.push(v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff);
+};
+
+const pushU64LE = (out: number[], v: bigint): void => {
+  const buf = new ArrayBuffer(8);
+  new DataView(buf).setBigUint64(0, v, true);
+  const u8 = new Uint8Array(buf);
+  for (let i = 0; i < 8; i++) out.push(u8[i]!);
+};
+
+interface TestBlockRef {
+  readonly round: number;
+  readonly author: number;
+  readonly digest: Uint8Array;
+}
+
+interface TestSignedBlockSpec {
+  readonly version: BlockVersion;
+  readonly epoch: bigint;
+  readonly round: number;
+  readonly author: number;
+  readonly timestampMs: bigint;
+  readonly ancestors?: ReadonlyArray<TestBlockRef>;
+  readonly transactions?: ReadonlyArray<Uint8Array>;
+  readonly transactionVotes?: ReadonlyArray<{ readonly blockRef: TestBlockRef; readonly rejects: ReadonlyArray<number> }>;
+  readonly transactionVotesCutoffRound?: number;
+  readonly commitVotes?: ReadonlyArray<{ readonly index: number; readonly digest: Uint8Array }>;
+  readonly misbehaviorReports?: ReadonlyArray<{ readonly target: number; readonly blockRef: TestBlockRef }>;
+  readonly signature?: Uint8Array;
+}
+
+const pushBlockRef = (out: number[], ref: TestBlockRef): void => {
+  pushU32LE(out, ref.round);
+  pushU32LE(out, ref.author);
+  for (const b of ref.digest) out.push(b);
+};
+
+const encodeSignedBlockBcs = (spec: TestSignedBlockSpec): Uint8Array => {
+  const out: number[] = [];
+  const variant = spec.version === "V1" ? 0 : spec.version === "V2" ? 1 : 2;
+  pushUleb128(out, variant);
+  pushU64LE(out, spec.epoch);
+  pushU32LE(out, spec.round);
+  pushU32LE(out, spec.author);
+  pushU64LE(out, spec.timestampMs);
+
+  const ancestors = spec.ancestors ?? [];
+  pushUleb128(out, ancestors.length);
+  for (const a of ancestors) pushBlockRef(out, a);
+
+  const txs = spec.transactions ?? [];
+  pushUleb128(out, txs.length);
+  for (const tx of txs) {
+    pushUleb128(out, tx.byteLength);
+    for (const b of tx) out.push(b);
+  }
+
+  if (spec.version === "V2" || spec.version === "V3") {
+    const votes = spec.transactionVotes ?? [];
+    pushUleb128(out, votes.length);
+    for (const v of votes) {
+      pushBlockRef(out, v.blockRef);
+      pushUleb128(out, v.rejects.length);
+      for (const r of v.rejects) pushU16LE(out, r);
+    }
+  }
+  if (spec.version === "V3") {
+    pushU32LE(out, spec.transactionVotesCutoffRound ?? 0);
+  }
+
+  const commitVotes = spec.commitVotes ?? [];
+  pushUleb128(out, commitVotes.length);
+  for (const cv of commitVotes) {
+    pushU32LE(out, cv.index);
+    for (const b of cv.digest) out.push(b);
+  }
+
+  const reports = spec.misbehaviorReports ?? [];
+  pushUleb128(out, reports.length);
+  for (const rep of reports) {
+    pushU32LE(out, rep.target);
+    pushUleb128(out, 0); // MisbehaviorProof::InvalidBlock
+    pushBlockRef(out, rep.blockRef);
+  }
+
+  const sig = spec.signature ?? new Uint8Array(64).fill(0xab);
+  pushUleb128(out, sig.byteLength);
+  for (const b of sig) out.push(b);
+
+  return new Uint8Array(out);
+};
+
+const encodeCustomerCheckpointFrame = (
+  channel: "certified_checkpoints" | "executed_checkpoints",
+  seq: bigint,
+  hubMs: number,
+  origin: number,
+  compressedPayload: Uint8Array,
+  flags = FLAG_ZSTD,
+): Uint8Array => {
+  const chBytes = new TextEncoder().encode(channel);
+  const bodyOff = 2 + chBytes.byteLength;
+  const headerBytes = bodyOff + 22;
+  const out = new Uint8Array(headerBytes + compressedPayload.byteLength);
+  const dv = new DataView(out.buffer);
+  out[0] = WIRE_VERSION;
+  out[1] = chBytes.byteLength;
+  out.set(chBytes, 2);
+  out[bodyOff] = flags;
+  out[bodyOff + 1] = origin;
+  dv.setBigUint64(bodyOff + 2, seq, true);
+  dv.setBigUint64(bodyOff + 10, BigInt(hubMs), true);
+  dv.setUint32(bodyOff + 18, compressedPayload.byteLength, true);
+  out.set(compressedPayload, headerBytes);
+  return out;
+};
+
+interface TestConsensusWireEntry {
+  readonly epoch: bigint;
+  readonly round: number;
+  readonly author: number;
+  readonly txCount: number;
+  readonly timestampMs: bigint;
+  readonly origin: number;
+  readonly digest: Uint8Array;
+  readonly compressedPayload: Uint8Array;
+  readonly flags?: number;
+}
+
+const encodeCustomerConsensusBatchFrame = (
+  batchSeq: number,
+  emitMs: number,
+  entries: ReadonlyArray<TestConsensusWireEntry>,
+): Uint8Array => {
+  const chBytes = new TextEncoder().encode("consensus_blocks");
+  const bodyOff = 2 + chBytes.byteLength; // 18
+  let total = bodyOff + 14;
+  for (const e of entries) total += 64 + e.compressedPayload.byteLength;
+  const out = new Uint8Array(total);
+  const dv = new DataView(out.buffer);
+  out[0] = WIRE_VERSION;
+  out[1] = chBytes.byteLength;
+  out.set(chBytes, 2);
+  dv.setUint16(bodyOff, entries.length, true);
+  dv.setUint32(bodyOff + 2, batchSeq, true);
+  dv.setBigUint64(bodyOff + 6, BigInt(emitMs), true);
+  let off = bodyOff + 14;
+  for (const e of entries) {
+    dv.setBigUint64(off, e.epoch, true);
+    dv.setUint32(off + 8, e.round, true);
+    dv.setUint16(off + 12, e.author, true);
+    dv.setUint16(off + 14, e.txCount, true);
+    dv.setBigUint64(off + 16, e.timestampMs, true);
+    out[off + 24] = e.flags ?? (FLAG_ZSTD | (e.txCount > 0 ? FLAG_HAS_TXS : 0));
+    out[off + 25] = e.origin;
+    dv.setUint16(off + 26, 0, true);
+    dv.setUint32(off + 28, e.compressedPayload.byteLength, true);
+    out.set(e.digest, off + 32);
+    out.set(e.compressedPayload, off + 64);
+    off += 64 + e.compressedPayload.byteLength;
+  }
+  return out;
+};
+
+const makeCheckpointProtoBytes = (seq: bigint, digest: string, epoch = 750n): Uint8Array => {
+  const msg = GrpcTypes.SubscribeCheckpointsResponse.create({
+    cursor: seq,
+    checkpoint: {
+      sequenceNumber: seq,
+      digest,
+      summary: {
+        epoch,
+        sequenceNumber: seq,
+        totalNetworkTransactions: seq * 10n,
+      },
+    },
+  });
+  return GrpcTypes.SubscribeCheckpointsResponse.toBinary(msg);
+};
+
+// ---- 1. BCS SignedBlock tests ----
+
+describe("SignedBlock BCS decoder (Block::V1, V2, V3)", () => {
+  test("decodes V1, V2, and V3 blocks (empty and multi-tx, commit votes, transaction votes, cutoff round, misbehavior reports)", async () => {
+    const ancestors: TestBlockRef[] = [
+      { round: 99, author: 0, digest: new Uint8Array(32).fill(0x11) },
+      { round: 99, author: 1, digest: new Uint8Array(32).fill(0x22) },
+      { round: 98, author: 2, digest: new Uint8Array(32).fill(0x33) },
+    ];
+    const tx1 = new TextEncoder().encode("sui-tx-payload-alpha");
+    const tx2 = new TextEncoder().encode("sui-tx-payload-beta-longer");
+    const commitDigest = new Uint8Array(32).fill(0xcd);
+    const reportDigest = new Uint8Array(32).fill(0xee);
+    const sig = new Uint8Array(64).fill(0x7f);
+
+    for (const version of ["V1", "V2", "V3"] as const) {
+      // Empty block
+      const emptyBcs = encodeSignedBlockBcs({
+        version,
+        epoch: 1234n,
+        round: 100,
+        author: 7,
+        timestampMs: 1_760_000_000_123n,
+        ancestors,
+        transactions: [],
+        signature: sig,
+      });
+      const empty = await Effect.runPromise(decodeSignedBlock(emptyBcs));
+      expect(empty.version).toBe(version);
+      expect(empty.epoch).toBe(1234n);
+      expect(empty.round).toBe(100);
+      expect(empty.author).toBe(7);
+      expect(empty.timestampMs).toBe(1_760_000_000_123n);
+      expect(empty.ancestors).toHaveLength(3);
+      expect(empty.ancestors[0]!.digestHex).toBe("11".repeat(32));
+      expect(empty.transactions).toHaveLength(0);
+      expect(empty.commitVotes).toHaveLength(0);
+      expect(empty.misbehaviorReports).toHaveLength(0);
+      expect(empty.signature).toEqual(sig);
+      expect(empty.rawBcs).toEqual(emptyBcs);
+
+      // Rich multi-tx block with votes & reports
+      const richBcs = encodeSignedBlockBcs({
+        version,
+        epoch: 1234n,
+        round: 101,
+        author: 12,
+        timestampMs: 1_760_000_000_456n,
+        ancestors,
+        transactions: [tx1, tx2],
+        transactionVotes: [{ blockRef: ancestors[0]!, rejects: [0, 3, 65535] }],
+        transactionVotesCutoffRound: 95,
+        commitVotes: [{ index: 4200, digest: commitDigest }],
+        misbehaviorReports: [{ target: 9, blockRef: { round: 97, author: 9, digest: reportDigest } }],
+        signature: sig,
+      });
+      const rich = await Effect.runPromise(decodeSignedBlock(richBcs));
+      expect(rich.version).toBe(version);
+      expect(rich.transactions).toHaveLength(2);
+      expect(rich.transactions[0]!.data).toEqual(tx1);
+      expect(rich.transactions[1]!.data).toEqual(tx2);
+      expect(rich.commitVotes).toHaveLength(1);
+      expect(rich.commitVotes[0]!.index).toBe(4200);
+      expect(rich.commitVotes[0]!.digestHex).toBe("cd".repeat(32));
+      expect(rich.misbehaviorReports).toHaveLength(1);
+      expect(rich.misbehaviorReports[0]!.target).toBe(9);
+      expect(rich.misbehaviorReports[0]!.proof._tag).toBe("InvalidBlock");
+      expect(rich.misbehaviorReports[0]!.proof.blockRef.digestHex).toBe("ee".repeat(32));
+
+      if (version === "V1") {
+        expect(rich.transactionVotes).toHaveLength(0);
+        expect(rich.transactionVotesCutoffRound).toBe(0);
+      } else if (version === "V2") {
+        expect(rich.transactionVotes).toHaveLength(1);
+        expect(rich.transactionVotes[0]!.rejects).toEqual([0, 3, 65535]);
+        expect(rich.transactionVotesCutoffRound).toBe(0);
+      } else {
+        expect(rich.transactionVotes).toHaveLength(1);
+        expect(rich.transactionVotes[0]!.rejects).toEqual([0, 3, 65535]);
+        expect(rich.transactionVotesCutoffRound).toBe(95);
+      }
+    }
+  });
+
+  test("decodes multi-byte ULEB128 (>127 ancestors) accurately", async () => {
+    const ancestors: TestBlockRef[] = Array.from({ length: 150 }, (_, i) => ({
+      round: 500,
+      author: i,
+      digest: new Uint8Array(32).fill(i & 0xff),
+    }));
+    const raw = encodeSignedBlockBcs({
+      version: "V3",
+      epoch: 1332n,
+      round: 501,
+      author: 5,
+      timestampMs: 1_800_000_000_000n,
+      ancestors,
+      transactions: [new Uint8Array([1, 2, 3])],
+      transactionVotesCutoffRound: 490,
+    });
+    const decoded = await Effect.runPromise(decodeSignedBlock(raw));
+    expect(decoded.ancestors).toHaveLength(150);
+    expect(decoded.ancestors[149]!.author).toBe(149);
+    expect(decoded.ancestors[149]!.digestHex).toBe((149).toString(16).padStart(2, "0").repeat(32));
+    expect(decoded.transactions).toHaveLength(1);
+    expect(decoded.transactionVotesCutoffRound).toBe(490);
+  });
+
+  test("rejects malformed, truncated, non-canonical ULEB128, and trailing-byte BCS with SuiStreamDecodeError", async () => {
+    const valid = encodeSignedBlockBcs({
+      version: "V2",
+      epoch: 1n,
+      round: 1,
+      author: 0,
+      timestampMs: 1000n,
+    });
+    const withTrailing = new Uint8Array(valid.byteLength + 1);
+    withTrailing.set(valid, 0);
+    withTrailing[valid.byteLength] = 0xff;
+
+    const badCases: Uint8Array[] = [
+      new Uint8Array([]),
+      new Uint8Array([3, 0, 0, 0]), // unknown variant 3
+      new Uint8Array([0x80, 0x00]), // non-canonical ULEB128
+      valid.subarray(0, 10), // truncated header
+      withTrailing, // trailing garbage
+    ];
+
+    for (const bad of badCases) {
+      const res = await Effect.runPromise(Effect.result(decodeSignedBlock(bad)));
+      expect(res._tag).toBe("Failure");
+      if (res._tag === "Failure") {
+        expect(res.failure._tag).toBe("SuiStreamDecodeError");
+        expect(res.failure.format).toBe("bcs");
+      }
+    }
+  });
+});
+
+// ---- 2. Binary & Text wire frame decoding tests ----
+
+describe("Wire frame decoding (all 3 channels + zstd + protobuf + BCS)", () => {
+  test("decodes certified_checkpoints and executed_checkpoints through real Bun.zstdCompressSync -> ZstdDecompressor.layerNative -> SubscribeCheckpointsResponse.fromBinary", async () => {
+    for (const channel of ["certified_checkpoints", "executed_checkpoints"] as const) {
+      const seq = channel === "certified_checkpoints" ? 987654321n : 987654322n;
+      const digest = channel === "certified_checkpoints" ? "CertDigestBase58" : "ExecDigestBase58";
+      const rawProto = makeCheckpointProtoBytes(seq, digest, 888n);
+      const compressed = Bun.zstdCompressSync(rawProto);
+      const frame = encodeCustomerCheckpointFrame(channel, seq, 1_760_000_001_000, 3, compressed);
+
+      const event = await Effect.runPromise(
+        decodeBinaryFrame(frame).pipe(Effect.provide(ZstdDecompressor.layerNative)),
+      );
+
+      expect(event._tag).toBe(channel === "certified_checkpoints" ? "CertifiedCheckpoint" : "ExecutedCheckpoint");
+      if (event._tag === "CertifiedCheckpoint" || event._tag === "ExecutedCheckpoint") {
+        expect(event.seq).toBe(seq);
+        expect(event.hubMs).toBe(1_760_000_001_000);
+        expect(event.origin).toBe(3);
+        expect(event.compressedBytes).toBe(compressed.byteLength);
+        expect(event.rawBytes).toBe(rawProto.byteLength);
+        expect(event.response.cursor).toBe(seq);
+        expect(event.checkpoint?.sequenceNumber).toBe(seq);
+        expect(event.checkpoint?.digest).toBe(digest);
+        expect(event.checkpoint?.summary?.epoch).toBe(888n);
+      }
+    }
+  });
+
+  test("decodes consensus_blocks multi-block batch with real zstd and V1/V2/V3 SignedBlock payloads", async () => {
+    const b1Raw = encodeSignedBlockBcs({
+      version: "V1",
+      epoch: 888n,
+      round: 5000,
+      author: 2,
+      timestampMs: 1_760_000_002_000n,
+      transactions: [],
+    });
+    const b2Raw = encodeSignedBlockBcs({
+      version: "V3",
+      epoch: 888n,
+      round: 5001,
+      author: 14,
+      timestampMs: 1_760_000_002_100n,
+      transactions: [new Uint8Array([0xde, 0xad, 0xbe, 0xef]), new Uint8Array([0xca, 0xfe])],
+      transactionVotesCutoffRound: 4990,
+    });
+    const d1 = new Uint8Array(32).fill(0xaa);
+    const d2 = new Uint8Array(32).fill(0xbb);
+    const c1 = Bun.zstdCompressSync(b1Raw);
+    const c2 = Bun.zstdCompressSync(b2Raw);
+
+    const frame = encodeCustomerConsensusBatchFrame(77, 1_760_000_002_150, [
+      { epoch: 888n, round: 5000, author: 2, txCount: 0, timestampMs: 1_760_000_002_000n, origin: 1, digest: d1, compressedPayload: c1 },
+      { epoch: 888n, round: 5001, author: 14, txCount: 2, timestampMs: 1_760_000_002_100n, origin: 4, digest: d2, compressedPayload: c2 },
+    ]);
+
+    const event = await Effect.runPromise(
+      decodeBinaryFrame(frame).pipe(Effect.provide(ZstdDecompressor.layerNative)),
+    );
+
+    expect(event._tag).toBe("ConsensusBatch");
+    if (event._tag === "ConsensusBatch") {
+      expect(event.batchSeq).toBe(77);
+      expect(event.emitMs).toBe(1_760_000_002_150);
+      expect(event.blocks).toHaveLength(2);
+
+      const first = event.blocks[0]!;
+      expect(first.hasTxs).toBe(false);
+      expect(first.txCount).toBe(0);
+      expect(first.author).toBe(2);
+      expect(first.digestHex).toBe(bytesToHex(d1));
+      expect(first.block.version).toBe("V1");
+      expect(first.block.transactions).toHaveLength(0);
+
+      const second = event.blocks[1]!;
+      expect(second.hasTxs).toBe(true);
+      expect(second.txCount).toBe(2);
+      expect(second.author).toBe(14);
+      expect(second.origin).toBe(4);
+      expect(second.compressedBytes).toBe(c2.byteLength);
+      expect(second.rawBytes).toBe(b2Raw.byteLength);
+      expect(second.digestHex).toBe(bytesToHex(d2));
+      expect(second.block.version).toBe("V3");
+      expect(second.block.transactions).toHaveLength(2);
+      expect(second.block.transactions[0]!.data).toEqual(new Uint8Array([0xde, 0xad, 0xbe, 0xef]));
+      expect(second.block.transactionVotesCutoffRound).toBe(4990);
+    }
+  });
+
+  test("ZstdDecompressor.layerCustom works with async decoders and wraps errors in SuiStreamDecompressionError", async () => {
+    const rawProto = makeCheckpointProtoBytes(55n, "CustomZstdDigest");
+    const compressed = Bun.zstdCompressSync(rawProto);
+    const frame = encodeCustomerCheckpointFrame("executed_checkpoints", 55n, 1_760_000_000_000, 0, compressed);
+
+    let calls = 0;
+    const ok = await Effect.runPromise(
+      decodeBinaryFrame(frame).pipe(
+        Effect.provide(
+          ZstdDecompressor.layerCustom(async (bytes) => {
+            calls++;
+            return Bun.zstdDecompressSync(bytes);
+          }),
+        ),
+      ),
+    );
+    expect(calls).toBe(1);
+    expect(ok._tag).toBe("ExecutedCheckpoint");
+
+    const failed = await Effect.runPromise(
+      decodeBinaryFrame(frame).pipe(
+        Effect.provide(
+          ZstdDecompressor.layerCustom(() => {
+            throw new Error("wasm boom");
+          }),
+        ),
+        Effect.catchTag("SuiStreamDecompressionError", (e) => Effect.succeed(e)),
+      ),
+    );
+    expect(failed._tag).toBe("SuiStreamDecompressionError");
+    if (failed._tag === "SuiStreamDecompressionError") {
+      expect(failed.channel).toBe("executed_checkpoints");
+      expect(failed.message).toContain("wasm boom");
+    }
+  });
+
+  test("rejects wire protocol violations, corrupt zstd payloads, and corrupt protobuf payloads with distinct tagged errors", async () => {
+    // 1. Bad wire version -> SuiStreamProtocolError
+    const badVersion = await Effect.runPromise(
+      decodeBinaryFrame(new Uint8Array([2, 3, 97, 98, 99])).pipe(
+        Effect.provide(ZstdDecompressor.layerNative),
+        Effect.result,
+      ),
+    );
+    expect(badVersion._tag).toBe("Failure");
+    if (badVersion._tag === "Failure") expect(badVersion.failure._tag).toBe("SuiStreamProtocolError");
+
+    // 2. Missing FLAG_ZSTD -> SuiStreamProtocolError
+    const compressed = Bun.zstdCompressSync(makeCheckpointProtoBytes(1n, "d"));
+    const noZstdFlag = encodeCustomerCheckpointFrame("certified_checkpoints", 1n, 1000, 0, compressed, 0x00);
+    const flagRes = await Effect.runPromise(
+      decodeBinaryFrame(noZstdFlag).pipe(Effect.provide(ZstdDecompressor.layerNative), Effect.result),
+    );
+    expect(flagRes._tag).toBe("Failure");
+    if (flagRes._tag === "Failure") expect(flagRes.failure._tag).toBe("SuiStreamProtocolError");
+
+    // 3. Valid zstd magic bytes followed by garbage -> SuiStreamDecompressionError
+    const fakeZstd = new Uint8Array([0x28, 0xb5, 0x2f, 0xfd, 0xff, 0xff, 0xff, 0xff]);
+    const badZstdFrame = encodeCustomerCheckpointFrame("certified_checkpoints", 2n, 1000, 0, fakeZstd);
+    const zstdRes = await Effect.runPromise(
+      decodeBinaryFrame(badZstdFrame).pipe(Effect.provide(ZstdDecompressor.layerNative), Effect.result),
+    );
+    expect(zstdRes._tag).toBe("Failure");
+    if (zstdRes._tag === "Failure") expect(zstdRes.failure._tag).toBe("SuiStreamDecompressionError");
+
+    // 4. Valid zstd compressing invalid protobuf wire tag 0 (field 0 is illegal in protobuf) -> SuiStreamDecodeError
+    const badProtoZstd = Bun.zstdCompressSync(new Uint8Array([0x00, 0x00, 0xff, 0xff]));
+    const badProtoFrame = encodeCustomerCheckpointFrame("executed_checkpoints", 3n, 1000, 0, badProtoZstd);
+    const protoRes = await Effect.runPromise(
+      decodeBinaryFrame(badProtoFrame).pipe(Effect.provide(ZstdDecompressor.layerNative), Effect.result),
+    );
+    expect(protoRes._tag).toBe("Failure");
+    if (protoRes._tag === "Failure") {
+      expect(protoRes.failure._tag).toBe("SuiStreamDecodeError");
+      if (protoRes.failure._tag === "SuiStreamDecodeError") {
+        expect(protoRes.failure.format).toBe("protobuf");
+      }
+    }
+  });
+
+  test("decodes server JSON control frames (subscribed, pong, error) and rejects invalid JSON/ops", async () => {
+    const sub = await Effect.runPromise(
+      decodeTextFrame(JSON.stringify({ op: "subscribed", channels: ["consensus_blocks"], compression: "zstd" })),
+    );
+    expect(sub).toEqual({ _tag: "Subscribed", channels: ["consensus_blocks"], compression: "zstd" });
+
+    const pongId = await Effect.runPromise(decodeTextFrame(JSON.stringify({ op: "pong", id: 1760000000000 })));
+    expect(pongId).toEqual({ _tag: "Pong", ts: 1760000000000, id: 1760000000000 });
+
+    const pongTs = await Effect.runPromise(decodeTextFrame(JSON.stringify({ op: "pong", ts: 12345 })));
+    expect(pongTs).toEqual({ _tag: "Pong", ts: 12345 });
+
+    const err = await Effect.runPromise(
+      decodeTextFrame(JSON.stringify({ op: "error", code: "INVALID_CHANNEL", message: "bad channel" })),
+    );
+    expect(err).toEqual({ _tag: "ServerError", code: "INVALID_CHANNEL", message: "bad channel" });
+
+    const badJson = await Effect.runPromise(Effect.result(decodeTextFrame("{not-json")));
+    expect(badJson._tag === "Failure" && badJson.failure._tag).toBe("SuiStreamDecodeError");
+
+    const badOp = await Effect.runPromise(Effect.result(decodeTextFrame(JSON.stringify({ op: "mystery" }))));
+    expect(badOp._tag === "Failure" && badOp.failure._tag).toBe("SuiStreamProtocolError");
+  });
+
+  test("buildStreamUrl builds exact query parameters and defaults endpoint", () => {
+    expect(DEFAULT_SUI_STREAM_ENDPOINT).toBe("wss://api.mirai.cloud/v1/sui/mainnet/stream");
+    const url = buildStreamUrl(
+      DEFAULT_SUI_STREAM_ENDPOINT,
+      {
+        channels: ["certified_checkpoints", "consensus_blocks"],
+        nonEmpty: true,
+        authors: [0, 12],
+      },
+      undefined,
+    );
+    const parsed = new URL(url);
+    expect(parsed.pathname).toBe("/v1/sui/mainnet/stream");
+    expect(parsed.searchParams.get("channels")).toBe("certified_checkpoints,consensus_blocks");
+    expect(parsed.searchParams.get("non_empty")).toBe("1");
+    expect(parsed.searchParams.get("authors")).toBe("0,12");
+    expect(parsed.searchParams.get("api_key")).toBeNull();
+  });
+});
+
+// ---- 3. Local Bun WebSocket E2E tests ----
+
+describe("SuiStream E2E against local Bun WebSocket server", () => {
+  test("SuiStream.connect: scoped lifecycle, auth header, live subscribe/unsubscribe/ping, all 3 channels, and clean Scope teardown", async () => {
+    const receivedAuthHeaders: (string | null)[] = [];
+    const receivedUrls: string[] = [];
+    const receivedControls: Record<string, unknown>[] = [];
+    let serverClosedCount = 0;
+
+    const certFrame = encodeCustomerCheckpointFrame(
+      "certified_checkpoints",
+      1001n,
+      1_760_000_010_000,
+      1,
+      Bun.zstdCompressSync(makeCheckpointProtoBytes(1001n, "CertDigest1001")),
+    );
+    const execFrame = encodeCustomerCheckpointFrame(
+      "executed_checkpoints",
+      1002n,
+      1_760_000_010_050,
+      2,
+      Bun.zstdCompressSync(makeCheckpointProtoBytes(1002n, "ExecDigest1002")),
+    );
+    const consensusFrame = encodeCustomerConsensusBatchFrame(9, 1_760_000_010_080, [
+      {
+        epoch: 900n,
+        round: 777,
+        author: 12,
+        txCount: 1,
+        timestampMs: 1_760_000_010_070n,
+        origin: 3,
+        digest: new Uint8Array(32).fill(0x55),
+        compressedPayload: Bun.zstdCompressSync(
+          encodeSignedBlockBcs({
+            version: "V3",
+            epoch: 900n,
+            round: 777,
+            author: 12,
+            timestampMs: 1_760_000_010_070n,
+            transactions: [new Uint8Array([9, 8, 7])],
+            transactionVotesCutoffRound: 770,
+          }),
+        ),
+      },
+    ]);
+
+    const server = Bun.serve<{ url: string }>({
+      port: 0,
+      fetch(req, srv) {
+        receivedAuthHeaders.push(req.headers.get("authorization"));
+        receivedUrls.push(req.url);
+        if (srv.upgrade(req, { data: { url: req.url } })) return;
+        return new Response("upgrade required", { status: 426 });
+      },
+      websocket: {
+        open(ws) {
+          const url = new URL(ws.data.url);
+          const ch = url.searchParams.get("channels")?.split(",").filter(Boolean) ?? [];
+          if (ch.length > 0) {
+            ws.send(JSON.stringify({ op: "subscribed", channels: ch, compression: "zstd" }));
+          }
+          ws.sendBinary(certFrame);
+        },
+        message(ws, raw) {
+          const msg = JSON.parse(String(raw)) as Record<string, unknown>;
+          receivedControls.push(msg);
+          if (msg.op === "subscribe") {
+            ws.send(JSON.stringify({ op: "subscribed", channels: msg.channels, compression: "zstd" }));
+            ws.sendBinary(execFrame);
+            ws.sendBinary(consensusFrame);
+          } else if (msg.op === "unsubscribe") {
+            ws.send(JSON.stringify({ op: "subscribed", channels: [], compression: "zstd" }));
+          } else if (msg.op === "ping") {
+            ws.send(JSON.stringify({ op: "pong", id: msg.id }));
+          }
+        },
+        close() {
+          serverClosedCount++;
+        },
+      },
+    });
+
+    try {
+      const endpoint = `ws://127.0.0.1:${server.port}/v1/sui/mainnet/stream`;
+      const collected = await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const sui = yield* SuiStream;
+            const session = yield* sui.connect({ channels: ["certified_checkpoints"] });
+
+            yield* session.subscribe({
+              channels: ["executed_checkpoints", "consensus_blocks"],
+              nonEmpty: true,
+              authors: [12],
+            });
+            yield* session.ping(4242);
+            yield* session.unsubscribe();
+
+            const events = yield* session.events.pipe(Stream.take(6), Stream.runCollect);
+            return [...events];
+          }),
+        ).pipe(
+          Effect.provide(
+            SuiStream.layerLive({
+              endpoint,
+              apiKey: Redacted.make("mc1_test_key_123"),
+              pingInterval: Duration.seconds(10),
+            }),
+          ),
+        ),
+      );
+
+      // Wait briefly for server close callback after Scope exit.
+      await new Promise((r) => setTimeout(r, 30));
+
+      expect(receivedAuthHeaders).toEqual(["Bearer mc1_test_key_123"]);
+      expect(new URL(receivedUrls[0]!).searchParams.get("channels")).toBe("certified_checkpoints");
+      expect(serverClosedCount).toBe(1);
+
+      expect(receivedControls).toEqual([
+        { op: "subscribe", channels: ["executed_checkpoints", "consensus_blocks"], non_empty: true, authors: [12] },
+        { op: "ping", id: 4242 },
+        { op: "unsubscribe" },
+      ]);
+
+      expect(collected.map((e) => e._tag)).toEqual([
+        "Subscribed",
+        "CertifiedCheckpoint",
+        "Subscribed",
+        "ExecutedCheckpoint",
+        "ConsensusBatch",
+        "Pong",
+      ]);
+
+      const certEv = collected[1]!;
+      expect(certEv._tag === "CertifiedCheckpoint" && certEv.checkpoint?.digest).toBe("CertDigest1001");
+      const execEv = collected[3]!;
+      expect(execEv._tag === "ExecutedCheckpoint" && execEv.checkpoint?.digest).toBe("ExecDigest1002");
+      const consEv = collected[4]!;
+      expect(consEv._tag === "ConsensusBatch" && consEv.blocks[0]!.block.round).toBe(777);
+      const pongEv = collected[5]!;
+      expect(pongEv._tag === "Pong" && pongEv.ts).toBe(4242);
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("SuiStream typed channel streams: certifiedCheckpoints(), executedCheckpoints(), and consensusBlocks(filter)", async () => {
+    const seenQueries: string[] = [];
+
+    const server = Bun.serve<{ url: string }>({
+      port: 0,
+      fetch(req, srv) {
+        seenQueries.push(new URL(req.url).search);
+        if (srv.upgrade(req, { data: { url: req.url } })) return;
+        return new Response("upgrade required", { status: 426 });
+      },
+      websocket: {
+        open(ws) {
+          const params = new URL(ws.data.url).searchParams;
+          const channels = (params.get("channels") ?? "").split(",").filter(Boolean);
+          ws.send(JSON.stringify({ op: "subscribed", channels, compression: "zstd" }));
+          if (channels.includes("certified_checkpoints")) {
+            ws.sendBinary(
+              encodeCustomerCheckpointFrame(
+                "certified_checkpoints",
+                501n,
+                1_760_000_020_000,
+                0,
+                Bun.zstdCompressSync(makeCheckpointProtoBytes(501n, "Cert501")),
+              ),
+            );
+          }
+          if (channels.includes("executed_checkpoints")) {
+            ws.sendBinary(
+              encodeCustomerCheckpointFrame(
+                "executed_checkpoints",
+                502n,
+                1_760_000_020_010,
+                1,
+                Bun.zstdCompressSync(makeCheckpointProtoBytes(502n, "Exec502")),
+              ),
+            );
+          }
+          if (channels.includes("consensus_blocks")) {
+            ws.sendBinary(
+              encodeCustomerConsensusBatchFrame(1, 1_760_000_020_020, [
+                {
+                  epoch: 901n,
+                  round: 88,
+                  author: 7,
+                  txCount: 1,
+                  timestampMs: 1_760_000_020_015n,
+                  origin: 0,
+                  digest: new Uint8Array(32).fill(0x22),
+                  compressedPayload: Bun.zstdCompressSync(
+                    encodeSignedBlockBcs({
+                      version: "V2",
+                      epoch: 901n,
+                      round: 88,
+                      author: 7,
+                      timestampMs: 1_760_000_020_015n,
+                      transactions: [new Uint8Array([1, 2])],
+                    }),
+                  ),
+                },
+              ]),
+            );
+          }
+        },
+        message() {},
+      },
+    });
+
+    try {
+      const layer = SuiStream.layerLive({
+        endpoint: `ws://127.0.0.1:${server.port}/v1/sui/mainnet/stream`,
+        apiKey: Redacted.make("mc1_typed_streams"),
+      });
+
+      const [cert, exec, cons] = await Effect.runPromise(
+        Effect.gen(function* () {
+          const sui = yield* SuiStream;
+          const c = yield* sui.certifiedCheckpoints().pipe(Stream.take(1), Stream.runCollect);
+          const e = yield* sui.executedCheckpoints().pipe(Stream.take(1), Stream.runCollect);
+          const b = yield* sui
+            .consensusBlocks({ nonEmpty: true, authors: [0, 7] })
+            .pipe(Stream.take(1), Stream.runCollect);
+          return [[...c][0]!, [...e][0]!, [...b][0]!] as const;
+        }).pipe(Effect.provide(layer)),
+      );
+
+      expect(cert._tag).toBe("CertifiedCheckpoint");
+      expect(cert.seq).toBe(501n);
+      expect(cert.checkpoint?.digest).toBe("Cert501");
+
+      expect(exec._tag).toBe("ExecutedCheckpoint");
+      expect(exec.seq).toBe(502n);
+      expect(exec.checkpoint?.digest).toBe("Exec502");
+
+      expect(cons._tag).toBe("ConsensusBatch");
+      expect(cons.blocks[0]!.block.version).toBe("V2");
+      expect(cons.blocks[0]!.author).toBe(7);
+
+      expect(seenQueries).toEqual([
+        "?channels=certified_checkpoints",
+        "?channels=executed_checkpoints",
+        "?channels=consensus_blocks&non_empty=1&authors=0%2C7",
+      ]);
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("SuiStream.stream auto-reconnects via Schedule on transient disconnect (1013 Lagging) and re-subscribes", async () => {
+    let connectionCount = 0;
+
+    const server = Bun.serve({
+      port: 0,
+      fetch(req, srv) {
+        if (srv.upgrade(req)) return;
+        return new Response("upgrade required", { status: 426 });
+      },
+      websocket: {
+        open(ws) {
+          connectionCount++;
+          const seq = BigInt(2000 + connectionCount);
+          ws.send(JSON.stringify({ op: "subscribed", channels: ["executed_checkpoints"], compression: "zstd" }));
+          ws.sendBinary(
+            encodeCustomerCheckpointFrame(
+              "executed_checkpoints",
+              seq,
+              1_760_000_030_000 + connectionCount,
+              0,
+              Bun.zstdCompressSync(makeCheckpointProtoBytes(seq, `ReconnectDigest${connectionCount}`)),
+            ),
+          );
+          if (connectionCount === 1) {
+            // Force a lagging close on first connection so Stream.retry reconnects.
+            setTimeout(() => ws.close(1013, "lagging receiver"), 10);
+          }
+        },
+        message() {},
+      },
+    });
+
+    try {
+      const events = await Effect.runPromise(
+        Effect.gen(function* () {
+          const sui = yield* SuiStream;
+          return yield* sui
+            .stream({
+              channels: ["executed_checkpoints"],
+              reconnectSchedule: Schedule.exponential(Duration.millis(15), 2).pipe(
+                Schedule.jittered,
+                Schedule.while(({ attempt }) => attempt <= 3),
+              ),
+            })
+            .pipe(
+              Stream.filter((e) => e._tag === "ExecutedCheckpoint"),
+              Stream.take(2),
+              Stream.runCollect,
+            );
+        }).pipe(
+          Effect.provide(
+            SuiStream.layerLive({
+              endpoint: `ws://127.0.0.1:${server.port}/v1/sui/mainnet/stream`,
+              apiKey: Redacted.make("mc1_reconnect_test"),
+            }),
+          ),
+        ),
+      );
+
+      const list = [...events];
+      expect(connectionCount).toBe(2);
+      expect(list).toHaveLength(2);
+      expect(list[0]!._tag === "ExecutedCheckpoint" && list[0]!.seq).toBe(2001n);
+      expect(list[1]!._tag === "ExecutedCheckpoint" && list[1]!.seq).toBe(2002n);
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("default reconnect schedule does NOT retry terminal auth close (4401) and surfaces SuiStreamClosedError / SuiStreamServerError via catchTag", async () => {
+    let authAttempts = 0;
+
+    const server = Bun.serve<{ path: string }>({
+      port: 0,
+      fetch(req, srv) {
+        const path = new URL(req.url).pathname;
+        if (srv.upgrade(req, { data: { path } })) return;
+        return new Response("upgrade required", { status: 426 });
+      },
+      websocket: {
+        open(ws) {
+          if (ws.data.path === "/auth-fail") {
+            authAttempts++;
+            ws.close(4401, "Unauthorized");
+          } else if (ws.data.path === "/server-err") {
+            ws.send(
+              JSON.stringify({
+                op: "error",
+                code: "FORBIDDEN_CHANNEL",
+                message: 'channel "consensus_blocks" is not enabled',
+              }),
+            );
+          }
+        },
+        message() {},
+      },
+    });
+
+    try {
+      // 1. Terminal 4401 close fails immediately without retrying and is caught by Stream.catchTag
+      const caughtClosed = await Effect.runPromise(
+        Effect.gen(function* () {
+          const sui = yield* SuiStream;
+          return yield* sui.stream({ channels: ["certified_checkpoints"] }).pipe(
+            Stream.catchTag("SuiStreamClosedError", (e) => Stream.make({ caught: e._tag, code: e.code } as const)),
+            Stream.runCollect,
+          );
+        }).pipe(
+          Effect.provide(
+            SuiStream.layerLive({
+              endpoint: `ws://127.0.0.1:${server.port}/auth-fail`,
+              apiKey: Redacted.make("mc1_revoked"),
+            }),
+          ),
+        ),
+      );
+      expect(authAttempts).toBe(1);
+      expect([...caughtClosed]).toEqual([{ caught: "SuiStreamClosedError", code: 4401 }]);
+
+      // 2. Typed channel stream surfaces server error frame as SuiStreamServerError via Stream.catchTag
+      const caughtServerErr = await Effect.runPromise(
+        Effect.gen(function* () {
+          const sui = yield* SuiStream;
+          return yield* sui.consensusBlocks().pipe(
+            Stream.catchTag("SuiStreamServerError", (e) =>
+              Stream.make({ caught: e._tag, code: e.code, message: e.message } as const),
+            ),
+            Stream.runCollect,
+          );
+        }).pipe(
+          Effect.provide(
+            SuiStream.layerLive({
+              endpoint: `ws://127.0.0.1:${server.port}/server-err`,
+              apiKey: Redacted.make("mc1_forbidden_channel"),
+            }),
+          ),
+        ),
+      );
+      expect([...caughtServerErr]).toEqual([
+        {
+          caught: "SuiStreamServerError",
+          code: "FORBIDDEN_CHANNEL",
+          message: 'channel "consensus_blocks" is not enabled',
+        },
+      ]);
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("session.close() ends stream cleanly and rejects subsequent sends with SuiStreamClosedError; custom webSocketFactory DI works", async () => {
+    const sent: string[] = [];
+    const listeners = new Map<string, Set<(ev: any) => void>>();
+    let state = 1; // OPEN
+
+    const mockWs = {
+      get readyState() {
+        return state;
+      },
+      binaryType: "arraybuffer",
+      send(data: string | Uint8Array | ArrayBuffer) {
+        sent.push(String(data));
+      },
+      close() {
+        state = 3;
+        for (const fn of listeners.get("close") ?? []) fn({ code: 1000, reason: "closed", wasClean: true });
+      },
+      addEventListener(type: string, fn: (ev: any) => void) {
+        let set = listeners.get(type);
+        if (!set) {
+          set = new Set();
+          listeners.set(type, set);
+        }
+        set.add(fn);
+      },
+      removeEventListener(type: string, fn: (ev: any) => void) {
+        listeners.get(type)?.delete(fn);
+      },
+    };
+
+    let capturedHeaders: Readonly<Record<string, string>> = {};
+    const customLayer = SuiStream.layer.pipe(
+      Layer.provide(
+        SuiStreamConfig.layer({
+          apiKey: Redacted.make("mc1_di_key"),
+          webSocketFactory: (_url, opts) => {
+            capturedHeaders = opts.headers;
+            return mockWs;
+          },
+        }),
+      ),
+      Layer.provide(ZstdDecompressor.layerNative),
+    );
+
+    const out = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const sui = yield* SuiStream;
+          const session = yield* sui.connect();
+
+          // Inject a non-fatal server error frame and verify it emits as ServerErrorEvent by default
+          for (const fn of listeners.get("message") ?? []) {
+            fn({ data: JSON.stringify({ op: "error", code: "UNKNOWN_OP", message: "bad op" }) });
+          }
+          yield* session.close();
+
+          const drained = yield* Stream.runCollect(session.events);
+          const sendAfterClose = yield* Effect.result(session.ping(1));
+          return { drained: [...drained], sendAfterClose };
+        }),
+      ).pipe(Effect.provide(customLayer)),
+    );
+
+    expect(capturedHeaders.Authorization).toBe("Bearer mc1_di_key");
+    expect(out.drained).toEqual([{ _tag: "ServerError", code: "UNKNOWN_OP", message: "bad op" }]);
+    expect(out.sendAfterClose._tag).toBe("Failure");
+    if (out.sendAfterClose._tag === "Failure") {
+      expect(out.sendAfterClose.failure).toBeInstanceOf(SuiStreamClosedError);
+    }
+    expect(sent).toEqual([]);
+  });
+
+  test("periodic pingInterval runs at 1x cadence in Scope and stops when Scope closes", async () => {
+    const pingTimes: number[] = [];
+
+    const server = Bun.serve({
+      port: 0,
+      fetch(req, srv) {
+        if (srv.upgrade(req)) return;
+        return new Response("upgrade required", { status: 426 });
+      },
+      websocket: {
+        open() {},
+        message(ws, raw) {
+          const msg = JSON.parse(String(raw)) as { op?: string; id?: number };
+          if (msg.op === "ping") {
+            pingTimes.push(performance.now());
+            ws.send(JSON.stringify({ op: "pong", id: msg.id }));
+          }
+        },
+      },
+    });
+
+    try {
+      const intervalMs = 40;
+      const scope = await Effect.runPromise(Scope.make());
+      const pongs = await Effect.runPromise(
+        Effect.gen(function* () {
+          const sui = yield* SuiStream;
+          const session = yield* sui.connect().pipe(Scope.provide(scope));
+          return yield* session.events.pipe(
+            Stream.filter((e) => e._tag === "Pong"),
+            Stream.take(3),
+            Stream.runCollect,
+          );
+        }).pipe(
+          Effect.provide(
+            SuiStream.layerLive({
+              endpoint: `ws://127.0.0.1:${server.port}/v1/sui/mainnet/stream`,
+              apiKey: Redacted.make("mc1_ping_test"),
+              pingInterval: Duration.millis(intervalMs),
+            }),
+          ),
+        ),
+      );
+
+      expect([...pongs]).toHaveLength(3);
+      expect(pingTimes).toHaveLength(3);
+      const gap1 = pingTimes[1]! - pingTimes[0]!;
+      const gap2 = pingTimes[2]! - pingTimes[1]!;
+      // 1x cadence (~40ms), strictly well below the buggy 2x cadence (~80ms)
+      expect(gap1).toBeGreaterThanOrEqual(intervalMs * 0.7);
+      expect(gap1).toBeLessThan(intervalMs * 1.75);
+      expect(gap2).toBeGreaterThanOrEqual(intervalMs * 0.7);
+      expect(gap2).toBeLessThan(intervalMs * 1.75);
+
+      await Effect.runPromise(Scope.close(scope, Exit.void));
+      const countAtClose = pingTimes.length;
+      await new Promise((r) => setTimeout(r, intervalMs * 2.5));
+      expect(pingTimes.length).toBe(countAtClose);
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("HTTP 401, 403, and 429 upgrade rejections fail fast with SuiStreamConnectionError.code and zero retries", async () => {
+    const counts: Record<number, number> = { 401: 0, 403: 0, 429: 0 };
+
+    const server = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const status = Number(new URL(req.url).pathname.slice(1));
+        if (status === 401 || status === 403 || status === 429) {
+          counts[status] = (counts[status] ?? 0) + 1;
+          return new Response(`refused ${status}`, { status });
+        }
+        return new Response("not found", { status: 404 });
+      },
+      websocket: {
+        message() {},
+      },
+    });
+
+    try {
+      for (const status of [401, 403, 429] as const) {
+        const caught = await Effect.runPromise(
+          Effect.gen(function* () {
+            const sui = yield* SuiStream;
+            return yield* sui.stream({ channels: ["certified_checkpoints"] }).pipe(
+              Stream.catchTag("SuiStreamConnectionError", (e) =>
+                Stream.make({ tag: e._tag, code: e.code } as const),
+              ),
+              Stream.runCollect,
+            );
+          }).pipe(
+            Effect.provide(
+              SuiStream.layerLive({
+                endpoint: `ws://127.0.0.1:${server.port}/${status}`,
+                apiKey: Redacted.make("mc1_http_refused"),
+              }),
+            ),
+          ),
+        );
+
+        expect(counts[status]).toBe(1);
+        expect([...caught]).toEqual([{ tag: "SuiStreamConnectionError", code: status }]);
+      }
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("authMode: 'query' scrubs raw and URL-encoded apiKey from SuiStreamConnectionError.message", async () => {
+    const secret = "mc1_super_secret+key/with=chars";
+    const encodedSecret = encodeURIComponent(secret);
+    let attempts = 0;
+
+    const customLayer = SuiStream.layer.pipe(
+      Layer.provide(
+        SuiStreamConfig.layer({
+          endpoint: "wss://api.mirai.cloud/v1/sui/mainnet/stream",
+          apiKey: Redacted.make(secret),
+          authMode: "query",
+          webSocketFactory: (url) => {
+            attempts++;
+            const listeners = new Map<string, Set<(ev: any) => void>>();
+            const ws = {
+              readyState: 0, // CONNECTING
+              binaryType: "arraybuffer",
+              send() {},
+              close() {},
+              addEventListener(type: string, fn: (ev: any) => void) {
+                let set = listeners.get(type);
+                if (!set) {
+                  set = new Set();
+                  listeners.set(type, set);
+                }
+                set.add(fn);
+                if (type === "error") {
+                  queueMicrotask(() => {
+                    fn({
+                      message: `WebSocket connection to '${url}' failed (raw=${secret}): Unexpected server response: 401`,
+                    });
+                  });
+                }
+              },
+              removeEventListener(type: string, fn: (ev: any) => void) {
+                listeners.get(type)?.delete(fn);
+              },
+            };
+            return ws;
+          },
+        }),
+      ),
+      Layer.provide(ZstdDecompressor.layerNative),
+    );
+
+    const err = await Effect.runPromise(
+      Effect.gen(function* () {
+        const sui = yield* SuiStream;
+        return yield* sui.stream({ channels: ["consensus_blocks"] }).pipe(
+          Stream.catchTag("SuiStreamConnectionError", (e) => Stream.make(e)),
+          Stream.runCollect,
+        );
+      }).pipe(Effect.provide(customLayer)),
+    );
+
+    const [connErr] = [...err];
+    expect(attempts).toBe(1);
+    expect(connErr?._tag).toBe("SuiStreamConnectionError");
+    if (connErr?._tag === "SuiStreamConnectionError") {
+      expect(connErr.code).toBe(401);
+      expect(connErr.url).toBe("wss://api.mirai.cloud/v1/sui/mainnet/stream?channels=consensus_blocks");
+      expect(connErr.message).not.toContain(secret);
+      expect(connErr.message).not.toContain(encodedSecret);
+      expect(connErr.message).toContain("<redacted>");
+    }
+  });
+
+  test("root @miraicloud/sdk re-exports SuiStream service, namespace, and tagged error classes", () => {
+    expect(RootSdk.SuiStream).toBe(SuiStream);
+    expect(RootSdk.SuiStreamConfig).toBe(SuiStreamConfig);
+    expect(RootSdk.ZstdDecompressor).toBe(ZstdDecompressor);
+    expect(RootSdk.SuiStreamConnectionError).toBe(SuiStreamConnectionError);
+    expect(RootSdk.SuiStreamServerError).toBe(SuiStreamServerError);
+    expect(RootSdk.SuiStreamSdk.SuiStream).toBe(SuiStream);
+    expect(RootSdk.SuiStreamSdk.SuiStreamConfig).toBe(SuiStreamConfig);
+    // Compile-time type check that SuiStreamEvent & SuiStreamError unions are exported cleanly.
+    const _ev: SuiStreamEvent = { _tag: "Pong", ts: 1 };
+    const _err: SuiStreamError = new SuiStreamConnectionError({ message: "test" });
+    expect(_ev._tag).toBe("Pong");
+    expect(_err._tag).toBe("SuiStreamConnectionError");
+  });
+});

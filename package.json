@@ -1,18 +1,67 @@
 {
-  "name": "miraicloud-sdks",
-  "private": true,
-  "type": "module",
-  "workspaces": [
-    "core",
-    "sdk"
+  "name": "@miraicloud/sdk",
+  "version": "0.1.0",
+  "description": "Official Effect v4 TypeScript SDK for mirai.cloud (unified 3-channel Sui live stream: certified checkpoints, executed checkpoints, and Mysticeti consensus blocks).",
+  "keywords": [
+    "miraicloud",
+    "sui",
+    "effect",
+    "streaming",
+    "websocket",
+    "zstd",
+    "mysticeti",
+    "checkpoints",
+    "typescript"
   ],
-  "scripts": {
-    "test": "npm test --workspaces --if-present",
-    "typecheck": "npm run typecheck --workspaces --if-present",
-    "build": "npm run build --workspace core && npm run build --workspace sdk"
+  "homepage": "https://github.com/miraicloud/sdk#readme",
+  "bugs": {
+    "url": "https://github.com/miraicloud/sdk/issues"
   },
-  "overrides": {
-    "effect": "4.0.5",
-    "@effect/platform-node-shared": "4.0.5"
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/miraicloud/sdk.git"
+  },
+  "license": "Apache-2.0",
+  "author": "Studio Mirai, LLC",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./sui-stream": {
+      "types": "./dist/sui-stream/index.d.ts",
+      "import": "./dist/sui-stream/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22.15.0"
+  },
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test test/",
+    "check": "tsc --noEmit && bun test test/ && bun run build"
+  },
+  "peerDependencies": {
+    "@mysten/sui": "^2.36.0",
+    "effect": "^4.2.0"
+  },
+  "devDependencies": {
+    "@mysten/sui": "2.36.0",
+    "@types/bun": "1.4.3",
+    "effect": "4.2.1",
+    "typescript": "7.0.2"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
   }
 }

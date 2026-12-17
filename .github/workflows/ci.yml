@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  typescript:
+    name: TypeScript (typecheck, test, build, Node 24 smoke)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+      - run: bun install --frozen-lockfile
+      - run: bun run check
+      - name: Node 24 ESM import & native zstd smoke test
+        run: |
+          node --input-type=module -e '
+            import { zstdCompressSync } from "node:zlib";
+            import { Effect } from "effect";
+            import * as root from "./dist/index.js";
+            import { SuiStream, ZstdDecompressor } from "./dist/sui-stream/index.js";
+            if (root.SuiStream !== SuiStream) throw new Error("root export mismatch");
+            const payload = new TextEncoder().encode("mirai.cloud sui stream zstd smoke");
+            const compressed = new Uint8Array(zstdCompressSync(payload));
+            const out = await Effect.runPromise(
+              ZstdDecompressor.use((z) => z.decompress(compressed, "smoke")).pipe(
+                Effect.provide(ZstdDecompressor.layerNative),
+              ),
+            );
+            if (new TextDecoder().decode(out) !== "mirai.cloud sui stream zstd smoke") {
+              throw new Error("zstd round-trip mismatch");
+            }
+            console.log("Node 24 ESM + zstd smoke test passed");
+          '
+      - name: Verify npm tarball contents
+        run: npm pack --dry-run
+
+  rust:
+    name: Rust (test & clippy)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - run: cargo test --workspace
+      - run: cargo clippy --workspace --all-targets -- -D warnings
