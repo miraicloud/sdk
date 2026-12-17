@@ -1,6 +1,6 @@
 /**
  * Shared Effect v4 `ZstdDecompressor` service for all compressed MiraiCloud
- * streams (Sui, Hyperliquid, and future products).
+ * streams (Sui and future products).
  *
  * - `ZstdDecompressor.layerNative`: auto-detects `Bun.zstdDecompressSync` OR
  *   Node.js `node:zlib` `zstdDecompressSync` (Node 22.15+ / 24+) with zero
