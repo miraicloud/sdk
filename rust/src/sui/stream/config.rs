@@ -26,14 +26,17 @@ pub enum Channel {
     ExecutedCheckpoints,
     /// Raw Mysticeti consensus blocks (`"consensus_blocks"`).
     ConsensusBlocks,
+    /// Executed Sui transactions (`"executed_transactions"`).
+    ExecutedTransactions,
 }
 
 impl Channel {
     /// All supported channels in canonical wire order.
-    pub const ALL: [Channel; 3] = [
+    pub const ALL: [Channel; 4] = [
         Channel::CertifiedCheckpoints,
         Channel::ExecutedCheckpoints,
         Channel::ConsensusBlocks,
+        Channel::ExecutedTransactions,
     ];
 
     /// Exact ASCII wire name used in URL query parameters, JSON control frames, and binary prefixes.
@@ -43,6 +46,7 @@ impl Channel {
             Channel::CertifiedCheckpoints => "certified_checkpoints",
             Channel::ExecutedCheckpoints => "executed_checkpoints",
             Channel::ConsensusBlocks => "consensus_blocks",
+            Channel::ExecutedTransactions => "executed_transactions",
         }
     }
 
@@ -53,6 +57,7 @@ impl Channel {
             "certified_checkpoints" => Some(Channel::CertifiedCheckpoints),
             "executed_checkpoints" => Some(Channel::ExecutedCheckpoints),
             "consensus_blocks" => Some(Channel::ConsensusBlocks),
+            "executed_transactions" => Some(Channel::ExecutedTransactions),
             _ => None,
         }
     }
@@ -64,6 +69,7 @@ impl Channel {
             b"certified_checkpoints" => Some(Channel::CertifiedCheckpoints),
             b"executed_checkpoints" => Some(Channel::ExecutedCheckpoints),
             b"consensus_blocks" => Some(Channel::ConsensusBlocks),
+            b"executed_transactions" => Some(Channel::ExecutedTransactions),
             _ => None,
         }
     }
@@ -81,7 +87,7 @@ impl FromStr for Channel {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Self::from_wire_name(s.trim()).ok_or_else(|| {
             StreamError::InvalidConfig(format!(
-                "unknown channel \"{s}\" (expected certified_checkpoints, executed_checkpoints, or consensus_blocks)"
+                "unknown channel \"{s}\" (expected certified_checkpoints, executed_checkpoints, consensus_blocks, or executed_transactions)"
             ))
         })
     }
@@ -202,6 +208,9 @@ pub struct StreamConfig {
     pub non_empty: bool,
     /// For `consensus_blocks`: optional validator authority index allowlist (`?authors=0,12`).
     pub authors: Vec<u16>,
+    /// For `executed_transactions`: deliver only transactions emitting at least one Move event
+    /// (plus watermark ticks) (`?has_events=1`).
+    pub has_events: bool,
     /// Automatic reconnection & re-subscription policy (enabled by default).
     pub reconnect: ReconnectConfig,
     /// Optional periodic client JSON keepalive ping interval (defaults to 20s).
@@ -219,6 +228,7 @@ impl StreamConfig {
             channels: Vec::new(),
             non_empty: false,
             authors: Vec::new(),
+            has_events: false,
             reconnect: ReconnectConfig::default(),
             ping_interval: Some(DEFAULT_PING_INTERVAL),
             max_decompressed_bytes: DEFAULT_MAX_DECOMPRESSED_BYTES,
@@ -259,6 +269,12 @@ impl StreamConfig {
     /// Filter `consensus_blocks` to blocks produced by the given validator authority indices.
     pub fn authors(mut self, authors: impl IntoIterator<Item = u16>) -> Self {
         self.authors = dedup_authors(authors);
+        self
+    }
+
+    /// Filter `executed_transactions` to transactions emitting at least one Move event (`?has_events=1`).
+    pub fn has_events(mut self, has_events: bool) -> Self {
+        self.has_events = has_events;
         self
     }
 
@@ -325,6 +341,7 @@ impl StreamConfig {
         channels: &[Channel],
         non_empty: bool,
         authors: &[u16],
+        has_events: bool,
     ) -> Result<Url, StreamError> {
         let mut url = Url::parse(&self.endpoint).map_err(|e| {
             StreamError::InvalidConfig(format!("invalid endpoint URL \"{}\": {e}", self.endpoint))
@@ -333,7 +350,9 @@ impl StreamConfig {
         // Preserve any non-subscription query parameters on the configured endpoint.
         let preserved: Vec<(String, String)> = url
             .query_pairs()
-            .filter(|(k, _)| k != "channels" && k != "non_empty" && k != "authors")
+            .filter(|(k, _)| {
+                k != "channels" && k != "non_empty" && k != "authors" && k != "has_events"
+            })
             .map(|(k, v)| (k.into_owned(), v.into_owned()))
             .collect();
 
@@ -362,6 +381,9 @@ impl StreamConfig {
                     .join(",");
                 pairs.append_pair("authors", &joined);
             }
+            if has_events {
+                pairs.append_pair("has_events", "1");
+            }
         }
 
         if url.query() == Some("") {
@@ -379,6 +401,7 @@ impl fmt::Debug for StreamConfig {
             .field("channels", &self.channels)
             .field("non_empty", &self.non_empty)
             .field("authors", &self.authors)
+            .field("has_events", &self.has_events)
             .field("reconnect", &self.reconnect)
             .field("ping_interval", &self.ping_interval)
             .field("max_decompressed_bytes", &self.max_decompressed_bytes)
@@ -394,6 +417,7 @@ pub struct StreamConfigBuilder {
     channels: Vec<Channel>,
     non_empty: bool,
     authors: Vec<u16>,
+    has_events: bool,
     reconnect: ReconnectConfig,
     ping_interval: Option<Duration>,
     max_decompressed_bytes: usize,
@@ -407,6 +431,7 @@ impl Default for StreamConfigBuilder {
             channels: Vec::new(),
             non_empty: false,
             authors: Vec::new(),
+            has_events: false,
             reconnect: ReconnectConfig::default(),
             ping_interval: Some(DEFAULT_PING_INTERVAL),
             max_decompressed_bytes: DEFAULT_MAX_DECOMPRESSED_BYTES,
@@ -453,6 +478,12 @@ impl StreamConfigBuilder {
         self
     }
 
+    /// Filter `executed_transactions` to transactions emitting at least one Move event (`?has_events=1`).
+    pub fn has_events(mut self, has_events: bool) -> Self {
+        self.has_events = has_events;
+        self
+    }
+
     /// Set the reconnection policy.
     pub fn reconnect(mut self, reconnect: ReconnectConfig) -> Self {
         self.reconnect = reconnect;
@@ -482,6 +513,7 @@ impl StreamConfigBuilder {
             channels: self.channels,
             non_empty: self.non_empty,
             authors: self.authors,
+            has_events: self.has_events,
             reconnect: self.reconnect,
             ping_interval: self.ping_interval,
             max_decompressed_bytes: self.max_decompressed_bytes,
@@ -500,6 +532,7 @@ impl fmt::Debug for StreamConfigBuilder {
             .field("channels", &self.channels)
             .field("non_empty", &self.non_empty)
             .field("authors", &self.authors)
+            .field("has_events", &self.has_events)
             .field("reconnect", &self.reconnect)
             .field("ping_interval", &self.ping_interval)
             .field("max_decompressed_bytes", &self.max_decompressed_bytes)

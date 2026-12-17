@@ -19,7 +19,7 @@ pub enum StreamError {
     #[error("zstd decompression error: {0}")]
     Decompress(String),
 
-    /// Protobuf decoding error for `SubscribeCheckpointsResponse`.
+    /// Protobuf decoding error for `SubscribeCheckpointsResponse` or `SubscribeTransactionsResponse`.
     #[error("protobuf decode error: {0}")]
     ProtobufDecode(#[from] prost::DecodeError),
 

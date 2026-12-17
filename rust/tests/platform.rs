@@ -94,9 +94,14 @@ fn sui_stream_builder_inherits_platform_config_and_redacts_debug() {
 
     let builder = client
         .sui()
-        .stream([Channel::ConsensusBlocks, Channel::ExecutedCheckpoints])
+        .stream([
+            Channel::ConsensusBlocks,
+            Channel::ExecutedCheckpoints,
+            Channel::ExecutedTransactions,
+        ])
         .non_empty(true)
         .authors([0, 12, 0])
+        .has_events(true)
         .reconnect(ReconnectConfig::disabled())
         .ping_interval(Some(Duration::from_secs(10)));
 
@@ -112,10 +117,15 @@ fn sui_stream_builder_inherits_platform_config_and_redacts_debug() {
     );
     assert_eq!(
         cfg.channels,
-        vec![Channel::ConsensusBlocks, Channel::ExecutedCheckpoints]
+        vec![
+            Channel::ConsensusBlocks,
+            Channel::ExecutedCheckpoints,
+            Channel::ExecutedTransactions,
+        ]
     );
     assert!(cfg.non_empty);
     assert_eq!(cfg.authors, vec![0, 12]);
+    assert!(cfg.has_events);
     assert!(!cfg.reconnect.enabled);
     assert_eq!(cfg.ping_interval, Some(Duration::from_secs(10)));
 }

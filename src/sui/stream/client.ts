@@ -1,5 +1,5 @@
 /**
- * Canonical Effect v4 `SuiStream` service for MiraiCloud's unified 3-channel
+ * Canonical Effect v4 `SuiStream` service for MiraiCloud's unified 4-channel
  * Sui Mainnet stream (`wss://api.mirai.cloud/v1/sui/mainnet/stream`).
  *
  * - `connect(options)`: scoped WebSocket session (`Scope.Scope` owns socket +
@@ -7,7 +7,8 @@
  *   methods (`subscribe`, `unsubscribe`, `ping`, `close`).
  * - `stream(options)`: auto-reconnecting `Stream` using Effect `Schedule`
  *   (exponential backoff with jitter, automatic re-subscribe on reconnect).
- * - `certifiedCheckpoints()`, `executedCheckpoints()`, `consensusBlocks(filter?)`:
+ * - `certifiedCheckpoints()`, `executedCheckpoints()`, `consensusBlocks(filter?)`,
+ *   `executedTransactions(filter?)`, `executedEvents()`:
  *   ergonomic typed single-channel `Stream`s.
  */
 
@@ -51,11 +52,14 @@ import type {
   ConsensusFilter,
   ConnectOptions,
   ExecutedCheckpointEvent,
+  ExecutedEventItem,
+  ExecutedTransactionsFilter,
+  ExecutedTxBatchEvent,
   StreamOptions,
   SubscribeOptions,
   SuiStreamEvent,
 } from "./types.js";
-import { decodeBinaryFrame, decodeTextFrame } from "./wire.js";
+import { decodeBinaryFrame, decodeTextFrame, flattenExecutedEvents } from "./wire.js";
 
 const WS_CONNECTING = 0;
 const WS_OPEN = 1;
@@ -92,6 +96,17 @@ export interface SuiStreamShape {
 
   /** Typed auto-reconnecting stream of decoded `"consensus_blocks"` batches with optional server-side filters. */
   readonly consensusBlocks: (filter?: ConsensusFilter) => Stream.Stream<ConsensusBatchEvent, SuiStreamError>;
+
+  /** Typed auto-reconnecting stream of decoded `"executed_transactions"` batches with optional server-side filters. */
+  readonly executedTransactions: (
+    filter?: ExecutedTransactionsFilter,
+  ) => Stream.Stream<ExecutedTxBatchEvent, SuiStreamError>;
+
+  /**
+   * Typed auto-reconnecting stream of flattened Move events (`ExecutedEventItem`)
+   * from `"executed_transactions"` with `hasEvents: true` (zero latency loss vs `SubscribeEvents`).
+   */
+  readonly executedEvents: () => Stream.Stream<ExecutedEventItem, SuiStreamError>;
 }
 
 type RawIncoming =
@@ -376,6 +391,7 @@ const makeConnect = (config: SuiStreamConfigShape, zstd: ZstdDecompressorShape) 
         if (opts.authors !== undefined) {
           msg.authors = opts.authors === null ? null : [...opts.authors];
         }
+        if (opts.hasEvents !== undefined) msg.has_events = opts.hasEvents;
         return sendJson(msg);
       };
 
@@ -451,16 +467,32 @@ const makeSuiStream = (config: SuiStreamConfigShape, zstd: ZstdDecompressorShape
       failOnServerError: true,
     }).pipe(Stream.filter((e): e is ConsensusBatchEvent => e._tag === "ConsensusBatch"));
 
+  const executedTransactions = (
+    filter?: ExecutedTransactionsFilter,
+  ): Stream.Stream<ExecutedTxBatchEvent, SuiStreamError> =>
+    stream({
+      channels: ["executed_transactions"],
+      hasEvents: filter?.hasEvents,
+      failOnServerError: true,
+    }).pipe(Stream.filter((e): e is ExecutedTxBatchEvent => e._tag === "ExecutedTxBatch"));
+
+  const executedEvents = (): Stream.Stream<ExecutedEventItem, SuiStreamError> =>
+    executedTransactions({ hasEvents: true }).pipe(
+      Stream.flatMap((batch) => Stream.fromArray(flattenExecutedEvents(batch))),
+    );
+
   return {
     connect,
     stream,
     certifiedCheckpoints,
     executedCheckpoints,
     consensusBlocks,
+    executedTransactions,
+    executedEvents,
   };
 };
 
-/** Effect v4 service for MiraiCloud's unified 3-channel Sui Mainnet live stream. */
+/** Effect v4 service for MiraiCloud's unified 4-channel Sui Mainnet live stream. */
 export class SuiStream extends Context.Service<SuiStream, SuiStreamShape>()(
   "@miraicloud/sdk/sui/stream/SuiStream",
 ) {

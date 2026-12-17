@@ -14,11 +14,24 @@ export type SubscribeCheckpointsResponse = GrpcTypes.SubscribeCheckpointsRespons
 /** Official `@mysten/sui` protobuf `sui.rpc.v2.Checkpoint`. */
 export type Checkpoint = GrpcTypes.Checkpoint;
 
-/** All 3 customer-facing ASCII channel names on `/v1/sui/mainnet/stream`. */
+/** Official `@mysten/sui` protobuf `sui.rpc.v2.SubscribeTransactionsResponse`. */
+export type SubscribeTransactionsResponse = GrpcTypes.SubscribeTransactionsResponse;
+
+/** Official `@mysten/sui` protobuf `sui.rpc.v2.ExecutedTransaction`. */
+export type ExecutedTransaction = GrpcTypes.ExecutedTransaction;
+
+/** Official `@mysten/sui` protobuf `sui.rpc.v2.Watermark`. */
+export type Watermark = GrpcTypes.Watermark;
+
+/** Official `@mysten/sui` protobuf `sui.rpc.v2.Event`. */
+export type Event = GrpcTypes.Event;
+
+/** All 4 customer-facing ASCII channel names on `/v1/sui/mainnet/stream`. */
 export const ALL_CHANNELS = [
   "certified_checkpoints",
   "executed_checkpoints",
   "consensus_blocks",
+  "executed_transactions",
 ] as const;
 
 export type Channel = (typeof ALL_CHANNELS)[number];
@@ -28,7 +41,8 @@ export type CheckpointChannel = "certified_checkpoints" | "executed_checkpoints"
 export const isChannel = (value: unknown): value is Channel =>
   value === "certified_checkpoints" ||
   value === "executed_checkpoints" ||
-  value === "consensus_blocks";
+  value === "consensus_blocks" ||
+  value === "executed_transactions";
 
 /** Server acknowledgment emitted after initial `?channels=...`, `subscribe`, or `unsubscribe`. */
 export interface SubscribedEvent {
@@ -88,6 +102,55 @@ export interface ConsensusBatchEvent {
   readonly blocks: ReadonlyArray<ConsensusBlockEvent>;
 }
 
+/** Single decoded executed transaction (or watermark tick) inside an `ExecutedTxBatchEvent`. */
+export interface ExecutedTxEvent {
+  readonly checkpoint: bigint;
+  readonly watermarkCheckpoint: bigint;
+  readonly eventCount: number;
+  readonly hasEvents: boolean;
+  readonly isWatermarkTick: boolean;
+  readonly origin: number;
+  /** 32-byte raw Sui transaction digest (all zeroes on `isWatermarkTick === true`). */
+  readonly digest: Uint8Array;
+  /** Lowercase hex encoding of `digest`. */
+  readonly digestHex: string;
+  readonly compressedLen: number;
+  readonly rawLen: number;
+  /** Full decoded `@mysten/sui` protobuf `sui.rpc.v2.SubscribeTransactionsResponse`. */
+  readonly response: SubscribeTransactionsResponse;
+  /** Convenience accessor for `response.transaction` (`undefined` on watermark ticks). */
+  readonly transaction: ExecutedTransaction | undefined;
+  /** Convenience accessor for `response.watermark`. */
+  readonly watermark: Watermark | undefined;
+  /** Convenience slice of `response.transaction?.events?.events ?? []`. */
+  readonly events: ReadonlyArray<Event>;
+}
+
+/** Micro-batched executed transactions (`1..=64` entries) from `"executed_transactions"`. */
+export interface ExecutedTxBatchEvent {
+  readonly _tag: "ExecutedTxBatch";
+  readonly channel: "executed_transactions";
+  readonly batchSeq: number;
+  readonly emitMs: number;
+  readonly transactions: ReadonlyArray<ExecutedTxEvent>;
+}
+
+/** Flattened typed Move event yielded by `SuiStream.executedEvents()`. */
+export interface ExecutedEventItem {
+  readonly checkpoint: bigint;
+  readonly watermarkCheckpoint: bigint;
+  /** Raw 32-byte Sui transaction digest from the wire header. */
+  readonly txDigest: Uint8Array;
+  /** Lowercase hex encoding of `txDigest`. */
+  readonly txDigestHex: string;
+  /** Zero-based index of this event within `transaction.events.events`. */
+  readonly eventIndex: number;
+  /** Decoded `@mysten/sui` protobuf `sui.rpc.v2.Event`. */
+  readonly event: Event;
+  /** Enclosing decoded `@mysten/sui` protobuf `sui.rpc.v2.ExecutedTransaction`. */
+  readonly transaction: ExecutedTransaction;
+}
+
 /** Server keepalive response (`{ op: "pong", ... }`). */
 export interface PongEvent {
   readonly _tag: "Pong";
@@ -108,6 +171,7 @@ export type SuiStreamEvent =
   | CertifiedCheckpointEvent
   | ExecutedCheckpointEvent
   | ConsensusBatchEvent
+  | ExecutedTxBatchEvent
   | PongEvent
   | ServerErrorEvent;
 
@@ -119,12 +183,20 @@ export interface ConsensusFilter {
   readonly authors?: ReadonlyArray<number> | undefined;
 }
 
+/** Optional server-side filter for the `"executed_transactions"` channel. */
+export interface ExecutedTransactionsFilter {
+  /** When `true`, forwards only transactions emitting at least one Move event (plus watermark ticks) via `has_events=1`. */
+  readonly hasEvents?: boolean | undefined;
+}
+
 /** Payload for a live `subscribe` control frame (replaces active channel set). */
 export interface SubscribeOptions {
   readonly channels: ReadonlyArray<Channel>;
   readonly nonEmpty?: boolean | undefined;
   /** Pass `null` or `[]` to clear an active author filter. */
   readonly authors?: ReadonlyArray<number> | null | undefined;
+  /** For `executed_transactions`: forward only transactions with Move events (`has_events`). */
+  readonly hasEvents?: boolean | undefined;
 }
 
 /** Options when opening a scoped WebSocket connection via `SuiStream.connect`. */
@@ -135,6 +207,8 @@ export interface ConnectOptions {
   readonly nonEmpty?: boolean | undefined;
   /** Initial `authors` filter for `consensus_blocks`. */
   readonly authors?: ReadonlyArray<number> | undefined;
+  /** Initial `has_events` filter for `executed_transactions` (`?has_events=1`). */
+  readonly hasEvents?: boolean | undefined;
   /**
    * When `true`, server `{ op: "error", code, message }` frames fail the event
    * stream with `SuiStreamServerError` instead of emitting `ServerErrorEvent`.

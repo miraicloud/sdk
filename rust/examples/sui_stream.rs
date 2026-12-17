@@ -49,11 +49,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => Vec::new(),
     };
 
+    let has_events = matches!(
+        env::var("MIRAICLOUD_HAS_EVENTS").as_deref(),
+        Ok("1" | "true" | "TRUE")
+    );
+
     let mut builder = client
         .sui()
         .stream(channels)
         .non_empty(non_empty)
-        .authors(authors);
+        .authors(authors)
+        .has_events(has_events);
 
     if let Ok(endpoint) = env::var("MIRAICLOUD_STREAM_ENDPOINT")
         && !endpoint.trim().is_empty()
@@ -121,6 +127,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 blk.compressed_len,
                                 blk.raw_len,
                             );
+                        }
+                    }
+                    StreamEvent::ExecutedTxBatch(batch) => {
+                        println!(
+                            "[executed_txs] batch_seq={} emit_ms={} entries={}",
+                            batch.batch_seq,
+                            batch.emit_ms,
+                            batch.transactions.len()
+                        );
+                        for tx in &batch.transactions {
+                            if tx.is_watermark_tick {
+                                println!(
+                                    "  [watermark] checkpoint={} watermark_checkpoint={} ({} -> {} B)",
+                                    tx.checkpoint,
+                                    tx.watermark_checkpoint,
+                                    tx.compressed_len,
+                                    tx.raw_len,
+                                );
+                            } else {
+                                let digest = tx
+                                    .transaction()
+                                    .and_then(|t| t.digest.as_deref())
+                                    .unwrap_or("<no-digest>");
+                                println!(
+                                    "  tx={} checkpoint={} watermark={} events={} ({} -> {} B)",
+                                    digest,
+                                    tx.checkpoint,
+                                    tx.watermark_checkpoint,
+                                    tx.events().len(),
+                                    tx.compressed_len,
+                                    tx.raw_len,
+                                );
+                            }
                         }
                     }
                     StreamEvent::Pong { ts } => {

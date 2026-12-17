@@ -1,12 +1,13 @@
 /**
  * `@miraicloud/sdk/sui/stream`: Canonical Effect v4 TypeScript SDK for
- * MiraiCloud's unified 3-channel Sui Mainnet stream
+ * MiraiCloud's unified 4-channel Sui Mainnet stream
  * (`wss://api.mirai.cloud/v1/sui/mainnet/stream`).
  *
- * Exposes fully typed decoded structs for all 3 channels:
+ * Exposes fully typed decoded structs for all 4 channels:
  * - `"certified_checkpoints"` -> `@mysten/sui` protobuf `SubscribeCheckpointsResponse`
  * - `"executed_checkpoints"`  -> `@mysten/sui` protobuf `SubscribeCheckpointsResponse`
  * - `"consensus_blocks"`      -> BCS-decoded Mysticeti `SignedBlock` (`Block::V1 | V2 | V3`)
+ * - `"executed_transactions"` -> `@mysten/sui` protobuf `SubscribeTransactionsResponse`
  */
 
 export * from "./bcs.js";

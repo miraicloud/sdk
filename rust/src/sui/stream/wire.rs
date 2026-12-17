@@ -6,27 +6,38 @@
 //!   `prefix + flags(1) + origin(1) + seq(8 LE) + hub_ms(8 LE) + payload_len(4 LE) + zstd_payload`
 //! - Consensus batch frame (`"consensus_blocks"`):
 //!   `prefix(18B) + count(2 LE) + batch_seq(4 LE) + emit_ms(8 LE) + count × (64B LE header + zstd_payload)`
+//! - Executed transactions batch frame (`"executed_transactions"`):
+//!   `prefix(23B) + count(2 LE) + batch_seq(4 LE) + emit_ms(8 LE) + count × (56B LE header + zstd_payload)`
 //! - Mandatory zstd compression (`flags & 0x01 != 0` and RFC 8878 magic `28 B5 2F FD`).
 
 use bytes::Bytes;
 use prost::Message as _;
 use serde_json::Value;
-use sui_rpc::proto::sui::rpc::v2::SubscribeCheckpointsResponse;
+use sui_rpc::proto::sui::rpc::v2::{SubscribeCheckpointsResponse, SubscribeTransactionsResponse};
 use zstd_safe::{DCtx, InBuffer, OutBuffer, ResetDirective, get_error_name, get_frame_content_size};
 
 use super::bcs_block::SignedBlock;
 use super::config::{Channel, DEFAULT_MAX_DECOMPRESSED_BYTES};
 use super::error::StreamError;
-use super::event::{CheckpointEvent, ConsensusBatchEvent, ConsensusBlockEvent, StreamEvent};
+use super::event::{
+    CheckpointEvent, ConsensusBatchEvent, ConsensusBlockEvent, ExecutedTxBatchEvent,
+    ExecutedTxEvent, StreamEvent,
+};
 
 /// Customer wire protocol version byte.
 pub const WIRE_VERSION: u8 = 1;
 
-/// Mandatory compression flag bit on checkpoint frames and consensus block entries.
+/// Mandatory compression flag bit on checkpoint frames, consensus block entries, and executed tx entries.
 pub const FLAG_ZSTD: u8 = 0x01;
 
 /// Set on consensus block header `flags` when `tx_count > 0`.
 pub const FLAG_HAS_TXS: u8 = 0x02;
+
+/// Set on executed transaction header `flags` when `event_count > 0`.
+pub const FLAG_HAS_EVENTS: u8 = 0x02;
+
+/// Set on executed transaction header `flags` for watermark-only progress ticks (no transaction).
+pub const FLAG_WATERMARK_TICK: u8 = 0x04;
 
 /// Checkpoint body header size after `[version, channel_len, channel_ascii]`:
 /// `flags(1) + origin(1) + seq(8) + hub_ms(8) + payload_len(4) = 22` bytes.
@@ -41,6 +52,16 @@ pub const CONSENSUS_BLOCK_HEADER_BYTES: usize = 64;
 
 /// Maximum number of consensus blocks allowed in a single batch frame.
 pub const CONSENSUS_MAX_BATCH_COUNT: usize = 20;
+
+/// Executed transactions customer body header size after `[1, 21, "executed_transactions"]`:
+/// `count(2) + batch_seq(4) + emit_ms(8) = 14` bytes.
+pub const EXECUTED_TX_CUSTOMER_BODY_HEADER_BYTES: usize = 14;
+
+/// Per-transaction header size inside an executed transactions batch frame (56 bytes LE).
+pub const EXECUTED_TX_HEADER_BYTES: usize = 56;
+
+/// Maximum number of executed transaction entries allowed in a single batch frame.
+pub const EXECUTED_TX_MAX_BATCH_COUNT: usize = 64;
 
 /// RFC 8878 zstd frame magic (`0xFD2FB528` little-endian).
 pub const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
@@ -297,6 +318,124 @@ fn decode_consensus_batch_body(
     })
 }
 
+/// Zero-copy parsed executed transaction entry inside a customer batch frame before zstd decompression.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RawExecutedTxEntry<'a> {
+    pub checkpoint: u64,
+    pub watermark_checkpoint: u64,
+    pub event_count: u16,
+    pub flags: u8,
+    pub origin: u8,
+    pub digest: [u8; 32],
+    pub payload: &'a [u8],
+}
+
+/// Zero-copy parsed customer `"executed_transactions"` batch frame before zstd decompression.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawExecutedTxBatch<'a> {
+    pub version: u8,
+    pub batch_seq: u32,
+    pub emit_ms: u64,
+    pub entries: Vec<RawExecutedTxEntry<'a>>,
+}
+
+/// Decode and strictly validate a customer-facing `"executed_transactions"` batch frame.
+pub fn decode_executed_tx_batch_frame(frame: &[u8]) -> Result<RawExecutedTxBatch<'_>, StreamError> {
+    let prefix = decode_frame_prefix(frame)?;
+    if prefix.channel != Channel::ExecutedTransactions {
+        return Err(StreamError::Protocol(format!(
+            "expected executed_transactions channel, got \"{}\"",
+            prefix.channel.as_str()
+        )));
+    }
+    decode_executed_tx_batch_body(prefix, frame)
+}
+
+fn decode_executed_tx_batch_body(
+    prefix: FramePrefix,
+    frame: &[u8],
+) -> Result<RawExecutedTxBatch<'_>, StreamError> {
+    let body_off = prefix.body_offset;
+    let header_end = body_off + EXECUTED_TX_CUSTOMER_BODY_HEADER_BYTES;
+    if frame.len() < header_end {
+        return Err(StreamError::Protocol(format!(
+            "executed_transactions batch frame truncated in 14-byte batch header (have {} bytes, need at least {header_end})",
+            frame.len()
+        )));
+    }
+
+    let count = usize::from(read_u16_le(frame, body_off));
+    if !(1..=EXECUTED_TX_MAX_BATCH_COUNT).contains(&count) {
+        return Err(StreamError::Protocol(format!(
+            "invalid executed_transactions batch count {count} (expected 1..={EXECUTED_TX_MAX_BATCH_COUNT})"
+        )));
+    }
+    let batch_seq = read_u32_le(frame, body_off + 2);
+    let emit_ms = read_u64_le(frame, body_off + 6);
+
+    let mut entries = Vec::with_capacity(count);
+    let mut off = header_end;
+    for idx in 0..count {
+        if off + EXECUTED_TX_HEADER_BYTES > frame.len() {
+            return Err(StreamError::Protocol(format!(
+                "executed_transactions batch truncated at entry {idx} header (offset {off}, len {})",
+                frame.len()
+            )));
+        }
+        let flags = frame[off + 18];
+        if (flags & FLAG_ZSTD) == 0 {
+            return Err(StreamError::Decompress(format!(
+                "executed_transactions entry {idx} missing mandatory FLAG_ZSTD (flags=0x{flags:02x})"
+            )));
+        }
+        let payload_len = read_u32_le(frame, off + 20) as usize;
+        let payload_start = off + EXECUTED_TX_HEADER_BYTES;
+        let payload_end = payload_start
+            .checked_add(payload_len)
+            .ok_or_else(|| StreamError::Protocol("executed_transactions payload_len overflow".into()))?;
+        if payload_end > frame.len() {
+            return Err(StreamError::Protocol(format!(
+                "executed_transactions batch truncated at entry {idx} payload (need {payload_end}, len {})",
+                frame.len()
+            )));
+        }
+        let payload = &frame[payload_start..payload_end];
+        if !is_zstd_frame(payload) {
+            return Err(StreamError::Decompress(format!(
+                "executed_transactions entry {idx} payload does not start with valid zstd frame magic"
+            )));
+        }
+
+        let mut digest = [0u8; 32];
+        digest.copy_from_slice(&frame[off + 24..off + 56]);
+
+        entries.push(RawExecutedTxEntry {
+            checkpoint: read_u64_le(frame, off),
+            watermark_checkpoint: read_u64_le(frame, off + 8),
+            event_count: read_u16_le(frame, off + 16),
+            flags,
+            origin: frame[off + 19],
+            digest,
+            payload,
+        });
+        off = payload_end;
+    }
+
+    if off != frame.len() {
+        return Err(StreamError::Protocol(format!(
+            "executed_transactions batch has {} trailing byte(s) after {count} entries",
+            frame.len() - off
+        )));
+    }
+
+    Ok(RawExecutedTxBatch {
+        version: prefix.version,
+        batch_seq,
+        emit_ms,
+        entries,
+    })
+}
+
 /// Reusable `zstd_safe::DCtx` with a bounded scratch buffer.
 pub struct ZstdDecoder {
     dctx: DCtx<'static>,
@@ -465,7 +604,7 @@ impl FrameDecoder {
                 match prefix.channel {
                     Channel::CertifiedCheckpoints => Ok(StreamEvent::CertifiedCheckpoint(event)),
                     Channel::ExecutedCheckpoints => Ok(StreamEvent::ExecutedCheckpoint(event)),
-                    Channel::ConsensusBlocks => unreachable!(),
+                    Channel::ConsensusBlocks | Channel::ExecutedTransactions => unreachable!(),
                 }
             }
             Channel::ConsensusBlocks => {
@@ -495,6 +634,33 @@ impl FrameDecoder {
                     batch_seq: batch.batch_seq,
                     emit_ms: batch.emit_ms,
                     blocks,
+                }))
+            }
+            Channel::ExecutedTransactions => {
+                let batch = decode_executed_tx_batch_body(prefix, frame)?;
+                let mut transactions = Vec::with_capacity(batch.entries.len());
+                for entry in batch.entries {
+                    let compressed_len = entry.payload.len();
+                    let decompressed = self.zstd.decompress(entry.payload)?;
+                    let raw_len = decompressed.len();
+                    let response = SubscribeTransactionsResponse::decode(decompressed)?;
+                    transactions.push(ExecutedTxEvent {
+                        checkpoint: entry.checkpoint,
+                        watermark_checkpoint: entry.watermark_checkpoint,
+                        event_count: entry.event_count,
+                        has_events: (entry.flags & FLAG_HAS_EVENTS) != 0,
+                        is_watermark_tick: (entry.flags & FLAG_WATERMARK_TICK) != 0,
+                        origin: entry.origin,
+                        digest: entry.digest,
+                        compressed_len,
+                        raw_len,
+                        response,
+                    });
+                }
+                Ok(StreamEvent::ExecutedTxBatch(ExecutedTxBatchEvent {
+                    batch_seq: batch.batch_seq,
+                    emit_ms: batch.emit_ms,
+                    transactions,
                 }))
             }
         }

@@ -128,6 +128,9 @@ export const buildStreamUrl = (
   if (options?.authors !== undefined && options.authors.length > 0) {
     url.searchParams.set("authors", options.authors.join(","));
   }
+  if (options?.hasEvents === true) {
+    url.searchParams.set("has_events", "1");
+  }
   if (queryApiKey !== undefined && queryApiKey !== "") {
     url.searchParams.set("api_key", queryApiKey);
   }

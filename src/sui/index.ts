@@ -1,7 +1,7 @@
 /**
  * `@miraicloud/sdk/sui`: MiraiCloud Sui product modules.
  *
- * Exposes the unified 3-channel Sui live stream (`Stream` namespace plus
+ * Exposes the unified 4-channel Sui live stream (`Stream` namespace plus
  * direct re-exports of `SuiStream`, `SuiStreamConfig`, types, and errors).
  */
 

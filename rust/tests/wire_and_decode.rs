@@ -1,7 +1,8 @@
 use std::time::Duration;
 
 use miraicloud::sui::stream::wire::{
-    FLAG_HAS_TXS, FLAG_ZSTD, WIRE_VERSION, decode_checkpoint_frame, decode_consensus_batch_frame,
+    FLAG_HAS_EVENTS, FLAG_HAS_TXS, FLAG_WATERMARK_TICK, FLAG_ZSTD, WIRE_VERSION,
+    decode_checkpoint_frame, decode_consensus_batch_frame, decode_executed_tx_batch_frame,
     decode_frame_prefix,
 };
 use miraicloud::sui::stream::{
@@ -9,7 +10,10 @@ use miraicloud::sui::stream::{
     compute_block_digest,
 };
 use prost::Message as _;
-use sui_rpc::proto::sui::rpc::v2::{Checkpoint, CheckpointSummary, SubscribeCheckpointsResponse};
+use sui_rpc::proto::sui::rpc::v2::{
+    Checkpoint, CheckpointSummary, Event, ExecutedTransaction, SubscribeCheckpointsResponse,
+    SubscribeTransactionsResponse, TransactionEvents, Watermark,
+};
 
 fn zstd_compress(raw: &[u8]) -> Vec<u8> {
     let bound = zstd_safe::compress_bound(raw.len());
@@ -134,6 +138,44 @@ fn encode_consensus_batch_wire_frame(
         out.push(e.flags);
         out.push(e.origin);
         out.extend_from_slice(&0u16.to_le_bytes()); // reserved
+        out.extend_from_slice(&(e.payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&e.digest);
+        out.extend_from_slice(&e.payload);
+    }
+    out
+}
+
+struct TestExecutedTxEntry {
+    checkpoint: u64,
+    watermark_checkpoint: u64,
+    event_count: u16,
+    flags: u8,
+    origin: u8,
+    digest: [u8; 32],
+    payload: Vec<u8>,
+}
+
+fn encode_executed_tx_batch_wire_frame(
+    batch_seq: u32,
+    emit_ms: u64,
+    entries: &[TestExecutedTxEntry],
+    count_override: Option<u16>,
+) -> Vec<u8> {
+    let ch = Channel::ExecutedTransactions.as_str().as_bytes();
+    let mut out = Vec::new();
+    out.push(WIRE_VERSION);
+    out.push(ch.len() as u8);
+    out.extend_from_slice(ch);
+    out.extend_from_slice(&count_override.unwrap_or(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&batch_seq.to_le_bytes());
+    out.extend_from_slice(&emit_ms.to_le_bytes());
+
+    for e in entries {
+        out.extend_from_slice(&e.checkpoint.to_le_bytes());
+        out.extend_from_slice(&e.watermark_checkpoint.to_le_bytes());
+        out.extend_from_slice(&e.event_count.to_le_bytes());
+        out.push(e.flags);
+        out.push(e.origin);
         out.extend_from_slice(&(e.payload.len() as u32).to_le_bytes());
         out.extend_from_slice(&e.digest);
         out.extend_from_slice(&e.payload);
@@ -323,6 +365,155 @@ fn decode_consensus_batch_wire_frame_matches_wire_ts_layout() {
 }
 
 #[test]
+fn decode_executed_transactions_batch_with_real_zstd_prost_events_and_watermark_ticks() {
+    assert_eq!(
+        Channel::ALL,
+        [
+            Channel::CertifiedCheckpoints,
+            Channel::ExecutedCheckpoints,
+            Channel::ConsensusBlocks,
+            Channel::ExecutedTransactions,
+        ]
+    );
+    assert_eq!(
+        "executed_transactions".parse::<Channel>().unwrap(),
+        Channel::ExecutedTransactions
+    );
+
+    let mut decoder = FrameDecoder::default();
+
+    // Entry 1: ExecutedTransaction with 2 Move events (known-size zstd)
+    let mut ev0 = Event::default();
+    ev0.package_id = Some("0x2".into());
+    ev0.module = Some("coin".into());
+    ev0.event_type = Some("0x2::coin::Mint".into());
+    ev0.event_index = Some(0);
+
+    let mut ev1 = Event::default();
+    ev1.package_id = Some("0x2".into());
+    ev1.module = Some("dex".into());
+    ev1.event_type = Some("0x2::dex::Swap".into());
+    ev1.event_index = Some(1);
+
+    let mut tx_events = TransactionEvents::default();
+    tx_events.events = vec![ev0, ev1];
+
+    let mut tx1 = ExecutedTransaction::default();
+    tx1.digest = Some("TxDigestBase58A".into());
+    tx1.checkpoint = Some(800_001);
+    tx1.events = Some(tx_events);
+
+    let mut wm1 = Watermark::default();
+    wm1.checkpoint = Some(800_000);
+
+    let mut resp1 = SubscribeTransactionsResponse::default();
+    resp1.transaction = Some(tx1);
+    resp1.watermark = Some(wm1);
+    let raw1 = resp1.encode_to_vec();
+    let zstd1 = zstd_compress(&raw1);
+    let digest1 = [0x11u8; 32];
+
+    // Entry 2: Watermark tick (no transaction, zeroed digest, unknown-size streaming zstd reusing DCtx!)
+    let mut wm2 = Watermark::default();
+    wm2.checkpoint = Some(800_002);
+    let mut resp2 = SubscribeTransactionsResponse::default();
+    resp2.watermark = Some(wm2);
+    let raw2 = resp2.encode_to_vec();
+    let zstd2 = zstd_compress_unknown_content_size(&raw2);
+
+    let frame = encode_executed_tx_batch_wire_frame(
+        91,
+        1_760_000_007_000,
+        &[
+            TestExecutedTxEntry {
+                checkpoint: 800_001,
+                watermark_checkpoint: 800_000,
+                event_count: 2,
+                flags: FLAG_ZSTD | FLAG_HAS_EVENTS,
+                origin: 2,
+                digest: digest1,
+                payload: zstd1.clone(),
+            },
+            TestExecutedTxEntry {
+                checkpoint: 800_002,
+                watermark_checkpoint: 800_002,
+                event_count: 0,
+                flags: FLAG_ZSTD | FLAG_WATERMARK_TICK,
+                origin: 3,
+                digest: [0u8; 32],
+                payload: zstd2.clone(),
+            },
+        ],
+        None,
+    );
+
+    // Exact prefix offset: `[1, 21, "executed_transactions"]` -> body_offset == 23.
+    let prefix = decode_frame_prefix(&frame).unwrap();
+    assert_eq!(prefix.version, 1);
+    assert_eq!(prefix.channel, Channel::ExecutedTransactions);
+    assert_eq!(prefix.body_offset, 23);
+
+    let raw_batch = decode_executed_tx_batch_frame(&frame).unwrap();
+    assert_eq!(raw_batch.batch_seq, 91);
+    assert_eq!(raw_batch.emit_ms, 1_760_000_007_000);
+    assert_eq!(raw_batch.entries.len(), 2);
+
+    let event = decoder.decode_binary_frame(&frame).unwrap();
+    match event {
+        StreamEvent::ExecutedTxBatch(batch) => {
+            assert_eq!(batch.batch_seq, 91);
+            assert_eq!(batch.emit_ms, 1_760_000_007_000);
+            assert_eq!(batch.transactions.len(), 2);
+
+            let first = &batch.transactions[0];
+            assert_eq!(first.checkpoint, 800_001);
+            assert_eq!(first.watermark_checkpoint, 800_000);
+            assert_eq!(first.event_count, 2);
+            assert!(first.has_events);
+            assert!(!first.is_watermark_tick);
+            assert_eq!(first.origin, 2);
+            assert_eq!(first.digest, digest1);
+            assert_eq!(first.compressed_len, zstd1.len());
+            assert_eq!(first.raw_len, raw1.len());
+            assert_eq!(
+                first.transaction().and_then(|t| t.digest.as_deref()),
+                Some("TxDigestBase58A")
+            );
+            assert_eq!(first.watermark().and_then(|w| w.checkpoint), Some(800_000));
+            assert_eq!(first.events().len(), 2);
+            assert_eq!(first.events()[0].module.as_deref(), Some("coin"));
+            assert_eq!(first.events()[1].event_type.as_deref(), Some("0x2::dex::Swap"));
+
+            let tick = &batch.transactions[1];
+            assert_eq!(tick.checkpoint, 800_002);
+            assert_eq!(tick.watermark_checkpoint, 800_002);
+            assert_eq!(tick.event_count, 0);
+            assert!(!tick.has_events);
+            assert!(tick.is_watermark_tick);
+            assert_eq!(tick.digest, [0u8; 32]);
+            assert_eq!(tick.compressed_len, zstd2.len());
+            assert_eq!(tick.raw_len, raw2.len());
+            assert!(tick.transaction().is_none());
+            assert_eq!(tick.watermark().and_then(|w| w.checkpoint), Some(800_002));
+            assert!(tick.events().is_empty());
+
+            // Batch-level flattened event iterator skips watermark ticks.
+            let flat: Vec<_> = batch.events().collect();
+            assert_eq!(flat.len(), 2);
+            assert_eq!(flat[0].checkpoint, 800_001);
+            assert_eq!(flat[0].watermark_checkpoint, 800_000);
+            assert_eq!(flat[0].tx_digest, digest1);
+            assert_eq!(flat[0].event_index, 0);
+            assert_eq!(flat[0].event.module.as_deref(), Some("coin"));
+            assert_eq!(flat[0].transaction.digest.as_deref(), Some("TxDigestBase58A"));
+            assert_eq!(flat[1].event_index, 1);
+            assert_eq!(flat[1].event.module.as_deref(), Some("dex"));
+        }
+        other => panic!("expected ExecutedTxBatch, got {other:?}"),
+    }
+}
+
+#[test]
 fn wire_decoder_enforces_mandatory_zstd_and_bounds() {
     let mut decoder = FrameDecoder::new(2048);
 
@@ -385,6 +576,77 @@ fn wire_decoder_enforces_mandatory_zstd_and_bounds() {
     let zero_batch = encode_consensus_batch_wire_frame(1, 1000, &[]);
     assert!(matches!(
         decoder.decode_binary_frame(&zero_batch),
+        Err(StreamError::Protocol(_))
+    ));
+
+    // 6. Executed transactions wire validation (missing FLAG_ZSTD, bad magic, count 0/65, trailing bytes)
+    let tx_zstd = zstd_compress(&SubscribeTransactionsResponse::default().encode_to_vec());
+    let tx_no_flag = encode_executed_tx_batch_wire_frame(
+        1,
+        1000,
+        &[TestExecutedTxEntry {
+            checkpoint: 10,
+            watermark_checkpoint: 10,
+            event_count: 0,
+            flags: 0x00,
+            origin: 0,
+            digest: [0u8; 32],
+            payload: tx_zstd.clone(),
+        }],
+        None,
+    );
+    assert!(matches!(
+        decoder.decode_binary_frame(&tx_no_flag),
+        Err(StreamError::Decompress(_))
+    ));
+
+    let tx_bad_magic = encode_executed_tx_batch_wire_frame(
+        1,
+        1000,
+        &[TestExecutedTxEntry {
+            checkpoint: 10,
+            watermark_checkpoint: 10,
+            event_count: 0,
+            flags: FLAG_ZSTD,
+            origin: 0,
+            digest: [0u8; 32],
+            payload: b"not-zstd-payload".to_vec(),
+        }],
+        None,
+    );
+    assert!(matches!(
+        decoder.decode_binary_frame(&tx_bad_magic),
+        Err(StreamError::Decompress(_))
+    ));
+
+    let tx_zero_count = encode_executed_tx_batch_wire_frame(1, 1000, &[], Some(0));
+    let tx_over_count = encode_executed_tx_batch_wire_frame(1, 1000, &[], Some(65));
+    assert!(matches!(
+        decoder.decode_binary_frame(&tx_zero_count),
+        Err(StreamError::Protocol(_))
+    ));
+    assert!(matches!(
+        decoder.decode_binary_frame(&tx_over_count),
+        Err(StreamError::Protocol(_))
+    ));
+
+    let mut tx_with_trailing = encode_executed_tx_batch_wire_frame(
+        1,
+        1000,
+        &[TestExecutedTxEntry {
+            checkpoint: 10,
+            watermark_checkpoint: 10,
+            event_count: 0,
+            flags: FLAG_ZSTD,
+            origin: 0,
+            digest: [0u8; 32],
+            payload: tx_zstd,
+        }],
+        None,
+    );
+    tx_with_trailing.push(0xfe);
+    assert!(matches!(
+        decoder.decode_binary_frame(&tx_with_trailing),
         Err(StreamError::Protocol(_))
     ));
 }
@@ -458,9 +720,14 @@ fn decode_json_control_frames_and_validate_config() {
 
     let valid = StreamConfig::builder()
         .api_key("mc1_valid")
-        .channels([Channel::CertifiedCheckpoints, Channel::CertifiedCheckpoints])
+        .channels([
+            Channel::CertifiedCheckpoints,
+            Channel::CertifiedCheckpoints,
+            Channel::ExecutedTransactions,
+        ])
         .non_empty(true)
         .authors([12, 0, 12])
+        .has_events(true)
         .reconnect(
             ReconnectConfig::default()
                 .initial_delay(Duration::from_millis(50))
@@ -468,8 +735,12 @@ fn decode_json_control_frames_and_validate_config() {
         )
         .build()
         .unwrap();
-    assert_eq!(valid.channels, vec![Channel::CertifiedCheckpoints]);
+    assert_eq!(
+        valid.channels,
+        vec![Channel::CertifiedCheckpoints, Channel::ExecutedTransactions]
+    );
     assert_eq!(valid.authors, vec![12, 0]);
+    assert!(valid.has_events);
     assert_eq!(
         valid.reconnect.delay_for_attempt(1),
         Duration::from_millis(50)

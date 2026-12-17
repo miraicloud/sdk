@@ -8,6 +8,7 @@ import { Duration, Effect, Exit, Layer, Redacted, Schedule, Scope, Stream } from
 import * as RootSdk from "../src/index.js";
 import * as SuiSdk from "../src/sui/index.js";
 import {
+  ALL_CHANNELS,
   type BlockVersion,
   buildStreamUrl,
   bytesToHex,
@@ -15,8 +16,11 @@ import {
   decodeSignedBlock,
   decodeTextFrame,
   DEFAULT_SUI_STREAM_ENDPOINT,
+  FLAG_HAS_EVENTS,
   FLAG_HAS_TXS,
+  FLAG_WATERMARK_TICK,
   FLAG_ZSTD,
+  flattenExecutedEvents,
   SuiStream,
   SuiStreamClosedError,
   SuiStreamConfig,
@@ -224,6 +228,85 @@ const makeCheckpointProtoBytes = (seq: bigint, digest: string, epoch = 750n): Ui
   return GrpcTypes.SubscribeCheckpointsResponse.toBinary(msg);
 };
 
+interface TestExecutedTxWireEntry {
+  readonly checkpoint: bigint;
+  readonly watermarkCheckpoint: bigint;
+  readonly eventCount: number;
+  readonly origin: number;
+  readonly digest: Uint8Array;
+  readonly compressedPayload: Uint8Array;
+  readonly flags?: number;
+}
+
+const encodeCustomerExecutedTxBatchFrame = (
+  batchSeq: number,
+  emitMs: number,
+  entries: ReadonlyArray<TestExecutedTxWireEntry>,
+  countOverride?: number,
+): Uint8Array => {
+  const chBytes = new TextEncoder().encode("executed_transactions");
+  const bodyOff = 2 + chBytes.byteLength; // 23
+  let total = bodyOff + 14;
+  for (const e of entries) total += 56 + e.compressedPayload.byteLength;
+  const out = new Uint8Array(total);
+  const dv = new DataView(out.buffer);
+  out[0] = WIRE_VERSION;
+  out[1] = chBytes.byteLength;
+  out.set(chBytes, 2);
+  dv.setUint16(bodyOff, countOverride ?? entries.length, true);
+  dv.setUint32(bodyOff + 2, batchSeq, true);
+  dv.setBigUint64(bodyOff + 6, BigInt(emitMs), true);
+  let off = bodyOff + 14;
+  for (const e of entries) {
+    dv.setBigUint64(off, e.checkpoint, true);
+    dv.setBigUint64(off + 8, e.watermarkCheckpoint, true);
+    dv.setUint16(off + 16, e.eventCount, true);
+    out[off + 18] = e.flags ?? (FLAG_ZSTD | (e.eventCount > 0 ? FLAG_HAS_EVENTS : 0));
+    out[off + 19] = e.origin;
+    dv.setUint32(off + 20, e.compressedPayload.byteLength, true);
+    out.set(e.digest, off + 24);
+    out.set(e.compressedPayload, off + 56);
+    off += 56 + e.compressedPayload.byteLength;
+  }
+  return out;
+};
+
+const makeExecutedTxProtoBytes = (
+  checkpoint: bigint,
+  watermarkCheckpoint: bigint,
+  txDigest?: string,
+  events: ReadonlyArray<{ readonly packageId: string; readonly module: string; readonly eventType: string; readonly eventIndex?: number }> = [],
+): Uint8Array => {
+  const msg = GrpcTypes.SubscribeTransactionsResponse.create({
+    watermark: {
+      checkpoint: watermarkCheckpoint,
+      cursor: new Uint8Array([1, 2, 3, 4]),
+    },
+    ...(txDigest !== undefined
+      ? {
+          transaction: {
+            digest: txDigest,
+            checkpoint,
+            transactionIndex: 3n,
+            ...(events.length > 0
+              ? {
+                  events: {
+                    events: events.map((ev) => ({
+                      packageId: ev.packageId,
+                      module: ev.module,
+                      eventType: ev.eventType,
+                      ...(ev.eventIndex !== undefined ? { eventIndex: ev.eventIndex } : {}),
+                    })),
+                  },
+                }
+              : {}),
+          },
+        }
+      : {}),
+  });
+  return GrpcTypes.SubscribeTransactionsResponse.toBinary(msg);
+};
+
 // ---- 1. BCS SignedBlock tests ----
 
 describe("SignedBlock BCS decoder (Block::V1, V2, V3)", () => {
@@ -365,7 +448,7 @@ describe("SignedBlock BCS decoder (Block::V1, V2, V3)", () => {
 
 // ---- 2. Binary & Text wire frame decoding tests ----
 
-describe("Wire frame decoding (all 3 channels + zstd + protobuf + BCS)", () => {
+describe("Wire frame decoding (all 4 channels + zstd + protobuf + BCS)", () => {
   test("decodes certified_checkpoints and executed_checkpoints through real Bun.zstdCompressSync -> ZstdDecompressor.layerNative -> SubscribeCheckpointsResponse.fromBinary", async () => {
     for (const channel of ["certified_checkpoints", "executed_checkpoints"] as const) {
       const seq = channel === "certified_checkpoints" ? 987654321n : 987654322n;
@@ -451,6 +534,174 @@ describe("Wire frame decoding (all 3 channels + zstd + protobuf + BCS)", () => {
       expect(second.block.transactions).toHaveLength(2);
       expect(second.block.transactions[0]!.data).toEqual(new Uint8Array([0xde, 0xad, 0xbe, 0xef]));
       expect(second.block.transactionVotesCutoffRound).toBe(4990);
+    }
+  });
+
+  test("decodes executed_transactions batch with real zstd, SubscribeTransactionsResponse protobuf, events, and watermark ticks", async () => {
+    expect(ALL_CHANNELS).toEqual([
+      "certified_checkpoints",
+      "executed_checkpoints",
+      "consensus_blocks",
+      "executed_transactions",
+    ]);
+
+    const tx1Raw = makeExecutedTxProtoBytes(90_001n, 90_000n, "TxDigestWithEvents1", [
+      { packageId: "0x2", module: "coin", eventType: "0x2::coin::Mint", eventIndex: 0 },
+      { packageId: "0x2", module: "swap", eventType: "0x2::swap::Filled", eventIndex: 1 },
+    ]);
+    const tx2Raw = makeExecutedTxProtoBytes(90_001n, 90_000n, "TxDigestNoEvents2", []);
+    const tickRaw = makeExecutedTxProtoBytes(90_002n, 90_002n, undefined, []);
+
+    const d1 = new Uint8Array(32).fill(0x11);
+    const d2 = new Uint8Array(32).fill(0x22);
+    const dZero = new Uint8Array(32);
+
+    const c1 = Bun.zstdCompressSync(tx1Raw);
+    const c2 = Bun.zstdCompressSync(tx2Raw);
+    const cTick = Bun.zstdCompressSync(tickRaw);
+
+    const frame = encodeCustomerExecutedTxBatchFrame(303, 1_760_000_005_000, [
+      {
+        checkpoint: 90_001n,
+        watermarkCheckpoint: 90_000n,
+        eventCount: 2,
+        origin: 1,
+        digest: d1,
+        compressedPayload: c1,
+        flags: FLAG_ZSTD | FLAG_HAS_EVENTS,
+      },
+      {
+        checkpoint: 90_001n,
+        watermarkCheckpoint: 90_000n,
+        eventCount: 0,
+        origin: 2,
+        digest: d2,
+        compressedPayload: c2,
+        flags: FLAG_ZSTD,
+      },
+      {
+        checkpoint: 90_002n,
+        watermarkCheckpoint: 90_002n,
+        eventCount: 0,
+        origin: 3,
+        digest: dZero,
+        compressedPayload: cTick,
+        flags: FLAG_ZSTD | FLAG_WATERMARK_TICK,
+      },
+    ]);
+
+    // Verify exact 23-byte channel prefix `[1, 21, "executed_transactions"]`.
+    expect(frame[0]).toBe(1);
+    expect(frame[1]).toBe(21);
+    expect(new TextDecoder().decode(frame.subarray(2, 23))).toBe("executed_transactions");
+
+    const event = await Effect.runPromise(
+      decodeBinaryFrame(frame).pipe(Effect.provide(ZstdDecompressor.layerNative)),
+    );
+
+    expect(event._tag).toBe("ExecutedTxBatch");
+    if (event._tag === "ExecutedTxBatch") {
+      expect(event.channel).toBe("executed_transactions");
+      expect(event.batchSeq).toBe(303);
+      expect(event.emitMs).toBe(1_760_000_005_000);
+      expect(event.transactions).toHaveLength(3);
+
+      const first = event.transactions[0]!;
+      expect(first.checkpoint).toBe(90_001n);
+      expect(first.watermarkCheckpoint).toBe(90_000n);
+      expect(first.eventCount).toBe(2);
+      expect(first.hasEvents).toBe(true);
+      expect(first.isWatermarkTick).toBe(false);
+      expect(first.origin).toBe(1);
+      expect(first.digest).toEqual(d1);
+      expect(first.digestHex).toBe(bytesToHex(d1));
+      expect(first.compressedLen).toBe(c1.byteLength);
+      expect(first.rawLen).toBe(tx1Raw.byteLength);
+      expect(first.transaction?.digest).toBe("TxDigestWithEvents1");
+      expect(first.watermark?.checkpoint).toBe(90_000n);
+      expect(first.events).toHaveLength(2);
+      expect(first.events[0]!.module).toBe("coin");
+      expect(first.events[1]!.eventType).toBe("0x2::swap::Filled");
+
+      const second = event.transactions[1]!;
+      expect(second.hasEvents).toBe(false);
+      expect(second.isWatermarkTick).toBe(false);
+      expect(second.eventCount).toBe(0);
+      expect(second.events).toHaveLength(0);
+      expect(second.transaction?.digest).toBe("TxDigestNoEvents2");
+
+      const tick = event.transactions[2]!;
+      expect(tick.checkpoint).toBe(90_002n);
+      expect(tick.watermarkCheckpoint).toBe(90_002n);
+      expect(tick.hasEvents).toBe(false);
+      expect(tick.isWatermarkTick).toBe(true);
+      expect(tick.digest).toEqual(dZero);
+      expect(tick.transaction).toBeUndefined();
+      expect(tick.watermark?.checkpoint).toBe(90_002n);
+      expect(tick.events).toHaveLength(0);
+
+      // flattenExecutedEvents skips zero-event tx and watermark tick.
+      const flat = flattenExecutedEvents(event);
+      expect(flat).toHaveLength(2);
+      expect(flat[0]!.checkpoint).toBe(90_001n);
+      expect(flat[0]!.watermarkCheckpoint).toBe(90_000n);
+      expect(flat[0]!.txDigest).toEqual(d1);
+      expect(flat[0]!.eventIndex).toBe(0);
+      expect(flat[0]!.event.module).toBe("coin");
+      expect(flat[0]!.transaction.digest).toBe("TxDigestWithEvents1");
+      expect(flat[1]!.eventIndex).toBe(1);
+      expect(flat[1]!.event.module).toBe("swap");
+    }
+  });
+
+  test("rejects malformed, uncompressed, out-of-range count, trailing-byte, and bad-protobuf executed_transactions frames", async () => {
+    const validPayload = Bun.zstdCompressSync(makeExecutedTxProtoBytes(10n, 10n, "TxOk"));
+    const d = new Uint8Array(32).fill(0xaa);
+
+    // 1. Missing FLAG_ZSTD -> SuiStreamProtocolError
+    const noZstd = encodeCustomerExecutedTxBatchFrame(1, 1000, [
+      { checkpoint: 10n, watermarkCheckpoint: 10n, eventCount: 0, origin: 0, digest: d, compressedPayload: validPayload, flags: 0x00 },
+    ]);
+    const r1 = await Effect.runPromise(decodeBinaryFrame(noZstd).pipe(Effect.provide(ZstdDecompressor.layerNative), Effect.result));
+    expect(r1._tag === "Failure" && r1.failure._tag).toBe("SuiStreamProtocolError");
+
+    // 2. Uncompressed raw bytes (bad zstd magic) -> SuiStreamProtocolError
+    const rawUncompressed = encodeCustomerExecutedTxBatchFrame(1, 1000, [
+      { checkpoint: 10n, watermarkCheckpoint: 10n, eventCount: 0, origin: 0, digest: d, compressedPayload: new Uint8Array([1, 2, 3, 4, 5]), flags: FLAG_ZSTD },
+    ]);
+    const r2 = await Effect.runPromise(decodeBinaryFrame(rawUncompressed).pipe(Effect.provide(ZstdDecompressor.layerNative), Effect.result));
+    expect(r2._tag === "Failure" && r2.failure._tag).toBe("SuiStreamProtocolError");
+
+    // 3. Batch count 0 and 65 (>64) -> SuiStreamProtocolError
+    const zeroCount = encodeCustomerExecutedTxBatchFrame(1, 1000, [], 0);
+    const overCount = encodeCustomerExecutedTxBatchFrame(1, 1000, [], 65);
+    for (const bad of [zeroCount, overCount]) {
+      const r = await Effect.runPromise(decodeBinaryFrame(bad).pipe(Effect.provide(ZstdDecompressor.layerNative), Effect.result));
+      expect(r._tag === "Failure" && r.failure._tag).toBe("SuiStreamProtocolError");
+    }
+
+    // 4. Trailing byte after valid entry -> SuiStreamProtocolError
+    const validFrame = encodeCustomerExecutedTxBatchFrame(1, 1000, [
+      { checkpoint: 10n, watermarkCheckpoint: 10n, eventCount: 0, origin: 0, digest: d, compressedPayload: validPayload, flags: FLAG_ZSTD },
+    ]);
+    const withTrailing = new Uint8Array(validFrame.byteLength + 1);
+    withTrailing.set(validFrame, 0);
+    withTrailing[validFrame.byteLength] = 0x99;
+    const rTrailing = await Effect.runPromise(decodeBinaryFrame(withTrailing).pipe(Effect.provide(ZstdDecompressor.layerNative), Effect.result));
+    expect(rTrailing._tag === "Failure" && rTrailing.failure._tag).toBe("SuiStreamProtocolError");
+
+    // 5. Valid zstd compressing invalid protobuf -> SuiStreamDecodeError
+    const badProto = encodeCustomerExecutedTxBatchFrame(1, 1000, [
+      { checkpoint: 10n, watermarkCheckpoint: 10n, eventCount: 0, origin: 0, digest: d, compressedPayload: Bun.zstdCompressSync(new Uint8Array([0x00, 0x00, 0xff])), flags: FLAG_ZSTD },
+    ]);
+    const rProto = await Effect.runPromise(decodeBinaryFrame(badProto).pipe(Effect.provide(ZstdDecompressor.layerNative), Effect.result));
+    expect(rProto._tag).toBe("Failure");
+    if (rProto._tag === "Failure") {
+      expect(rProto.failure._tag).toBe("SuiStreamDecodeError");
+      if (rProto.failure._tag === "SuiStreamDecodeError") {
+        expect(rProto.failure.channel).toBe("executed_transactions");
+        expect(rProto.failure.format).toBe("protobuf");
+      }
     }
   });
 
@@ -563,18 +814,27 @@ describe("Wire frame decoding (all 3 channels + zstd + protobuf + BCS)", () => {
     const url = buildStreamUrl(
       DEFAULT_SUI_STREAM_ENDPOINT,
       {
-        channels: ["certified_checkpoints", "consensus_blocks"],
+        channels: ["certified_checkpoints", "consensus_blocks", "executed_transactions"],
         nonEmpty: true,
         authors: [0, 12],
+        hasEvents: true,
       },
       undefined,
     );
     const parsed = new URL(url);
     expect(parsed.pathname).toBe("/v1/sui/mainnet/stream");
-    expect(parsed.searchParams.get("channels")).toBe("certified_checkpoints,consensus_blocks");
+    expect(parsed.searchParams.get("channels")).toBe("certified_checkpoints,consensus_blocks,executed_transactions");
     expect(parsed.searchParams.get("non_empty")).toBe("1");
     expect(parsed.searchParams.get("authors")).toBe("0,12");
+    expect(parsed.searchParams.get("has_events")).toBe("1");
     expect(parsed.searchParams.get("api_key")).toBeNull();
+
+    const urlWithoutEvents = buildStreamUrl(
+      DEFAULT_SUI_STREAM_ENDPOINT,
+      { channels: ["executed_transactions"], hasEvents: false },
+      undefined,
+    );
+    expect(new URL(urlWithoutEvents).searchParams.get("has_events")).toBeNull();
   });
 });
 
@@ -826,6 +1086,148 @@ describe("SuiStream E2E against local Bun WebSocket server", () => {
         "?channels=certified_checkpoints",
         "?channels=executed_checkpoints",
         "?channels=consensus_blocks&non_empty=1&authors=0%2C7",
+      ]);
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("SuiStream executedTransactions(filter), executedEvents(), and live has_events subscribe control", async () => {
+    const seenQueries: string[] = [];
+    const seenControls: Record<string, unknown>[] = [];
+
+    const txDigestA = new Uint8Array(32).fill(0xa1);
+    const txDigestB = new Uint8Array(32).fill(0xb2);
+    const zeroDigest = new Uint8Array(32);
+
+    const txBatchFrame = encodeCustomerExecutedTxBatchFrame(44, 1_760_000_099_000, [
+      {
+        checkpoint: 700_001n,
+        watermarkCheckpoint: 700_000n,
+        eventCount: 2,
+        origin: 1,
+        digest: txDigestA,
+        compressedPayload: Bun.zstdCompressSync(
+          makeExecutedTxProtoBytes(700_001n, 700_000n, "DigestA", [
+            { packageId: "0x2", module: "dex", eventType: "0x2::dex::Swap", eventIndex: 0 },
+            { packageId: "0x2", module: "dex", eventType: "0x2::dex::Fee", eventIndex: 1 },
+          ]),
+        ),
+        flags: FLAG_ZSTD | FLAG_HAS_EVENTS,
+      },
+      {
+        checkpoint: 700_001n,
+        watermarkCheckpoint: 700_000n,
+        eventCount: 0,
+        origin: 1,
+        digest: txDigestB,
+        compressedPayload: Bun.zstdCompressSync(makeExecutedTxProtoBytes(700_001n, 700_000n, "DigestB", [])),
+        flags: FLAG_ZSTD,
+      },
+      {
+        checkpoint: 700_002n,
+        watermarkCheckpoint: 700_002n,
+        eventCount: 0,
+        origin: 1,
+        digest: zeroDigest,
+        compressedPayload: Bun.zstdCompressSync(makeExecutedTxProtoBytes(700_002n, 700_002n, undefined, [])),
+        flags: FLAG_ZSTD | FLAG_WATERMARK_TICK,
+      },
+    ]);
+
+    const server = Bun.serve<{ url: string }>({
+      port: 0,
+      fetch(req, srv) {
+        seenQueries.push(new URL(req.url).search);
+        if (srv.upgrade(req, { data: { url: req.url } })) return;
+        return new Response("upgrade required", { status: 426 });
+      },
+      websocket: {
+        open(ws) {
+          const params = new URL(ws.data.url).searchParams;
+          const channels = (params.get("channels") ?? "").split(",").filter(Boolean);
+          if (channels.length > 0) {
+            ws.send(JSON.stringify({ op: "subscribed", channels, compression: "zstd" }));
+            if (channels.includes("executed_transactions")) {
+              ws.sendBinary(txBatchFrame);
+            }
+          }
+        },
+        message(ws, raw) {
+          const msg = JSON.parse(String(raw)) as Record<string, unknown>;
+          seenControls.push(msg);
+          if (msg.op === "subscribe") {
+            ws.send(JSON.stringify({ op: "subscribed", channels: msg.channels, compression: "zstd" }));
+            ws.sendBinary(txBatchFrame);
+          }
+        },
+      },
+    });
+
+    try {
+      const layer = SuiStream.layerLive({
+        endpoint: `ws://127.0.0.1:${server.port}/v1/sui/mainnet/stream`,
+        apiKey: Redacted.make("mc1_exec_tx_test"),
+      });
+
+      const result = await Effect.runPromise(
+        Effect.gen(function* () {
+          const sui = yield* SuiStream;
+          const batch1 = yield* sui.executedTransactions().pipe(Stream.take(1), Stream.runCollect);
+          const batch2 = yield* sui
+            .executedTransactions({ hasEvents: true })
+            .pipe(Stream.take(1), Stream.runCollect);
+          const flatEvents = yield* sui.executedEvents().pipe(Stream.take(2), Stream.runCollect);
+
+          const liveEvents = yield* Effect.scoped(
+            Effect.gen(function* () {
+              const session = yield* sui.connect();
+              yield* session.subscribe({ channels: ["executed_transactions"], hasEvents: true });
+              yield* session.subscribe({ channels: ["executed_transactions"], hasEvents: false });
+              const collected = yield* session.events.pipe(Stream.take(2), Stream.runCollect);
+              return [...collected];
+            }),
+          );
+
+          return {
+            batch1: [...batch1][0]!,
+            batch2: [...batch2][0]!,
+            flatEvents: [...flatEvents],
+            liveEvents,
+          };
+        }).pipe(Effect.provide(layer)),
+      );
+
+      expect(result.batch1._tag).toBe("ExecutedTxBatch");
+      expect(result.batch1.channel).toBe("executed_transactions");
+      expect(result.batch1.batchSeq).toBe(44);
+      expect(result.batch1.transactions).toHaveLength(3);
+      expect(result.batch1.transactions[2]!.isWatermarkTick).toBe(true);
+
+      expect(result.batch2._tag).toBe("ExecutedTxBatch");
+      expect(result.batch2.transactions[0]!.hasEvents).toBe(true);
+      expect(result.batch2.transactions[0]!.events).toHaveLength(2);
+
+      expect(result.flatEvents).toHaveLength(2);
+      expect(result.flatEvents[0]!.checkpoint).toBe(700_001n);
+      expect(result.flatEvents[0]!.watermarkCheckpoint).toBe(700_000n);
+      expect(result.flatEvents[0]!.txDigest).toEqual(txDigestA);
+      expect(result.flatEvents[0]!.eventIndex).toBe(0);
+      expect(result.flatEvents[0]!.event.eventType).toBe("0x2::dex::Swap");
+      expect(result.flatEvents[0]!.transaction.digest).toBe("DigestA");
+      expect(result.flatEvents[1]!.eventIndex).toBe(1);
+      expect(result.flatEvents[1]!.event.eventType).toBe("0x2::dex::Fee");
+
+      expect(result.liveEvents.map((e) => e._tag)).toEqual(["Subscribed", "ExecutedTxBatch"]);
+      expect(seenQueries).toEqual([
+        "?channels=executed_transactions",
+        "?channels=executed_transactions&has_events=1",
+        "?channels=executed_transactions&has_events=1",
+        "",
+      ]);
+      expect(seenControls).toEqual([
+        { op: "subscribe", channels: ["executed_transactions"], has_events: true },
+        { op: "subscribe", channels: ["executed_transactions"], has_events: false },
       ]);
     } finally {
       server.stop(true);

@@ -4,9 +4,9 @@
 //! product modules controlled via Cargo features:
 //!
 //! - `sui-stream` (enabled by default; also aliased by `sui`): unified
-//!   3-channel Sui Mainnet WebSocket stream (`wss://api.mirai.cloud/v1/sui/mainnet/stream`)
-//!   with mandatory `zstd` decompression, `sui-rpc` protobuf checkpoint decoding,
-//!   and BCS Mysticeti `SignedBlock` (`V1`/`V2`/`V3`) decoding.
+//!   4-channel Sui Mainnet WebSocket stream (`wss://api.mirai.cloud/v1/sui/mainnet/stream`)
+//!   with mandatory `zstd` decompression, `sui-rpc` protobuf checkpoint & executed-transaction
+//!   decoding, and BCS Mysticeti `SignedBlock` (`V1`/`V2`/`V3`) decoding.
 //!
 //! # Quick Start
 //!

@@ -4,14 +4,19 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use miraicloud::MiraiCloud;
-use miraicloud::sui::stream::wire::{FLAG_HAS_TXS, FLAG_ZSTD, WIRE_VERSION};
+use miraicloud::sui::stream::wire::{
+    FLAG_HAS_EVENTS, FLAG_HAS_TXS, FLAG_WATERMARK_TICK, FLAG_ZSTD, WIRE_VERSION,
+};
 use miraicloud::sui::stream::{
     BlockVersion, Channel, ReconnectConfig, StreamConfig, StreamError, StreamEvent,
     SuiStreamClient, compute_block_digest,
 };
 use prost::Message as _;
 use serde_json::{Value, json};
-use sui_rpc::proto::sui::rpc::v2::{Checkpoint, SubscribeCheckpointsResponse};
+use sui_rpc::proto::sui::rpc::v2::{
+    Checkpoint, Event, ExecutedTransaction, SubscribeCheckpointsResponse,
+    SubscribeTransactionsResponse, TransactionEvents, Watermark,
+};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 use tokio_tungstenite::accept_hdr_async;
@@ -99,17 +104,79 @@ fn make_v3_consensus_batch_frame(
     out
 }
 
+fn make_executed_tx_batch_frame(batch_seq: u32, checkpoint: u64) -> Vec<u8> {
+    let mut ev = Event::default();
+    ev.package_id = Some("0x2".into());
+    ev.module = Some("amm".into());
+    ev.event_type = Some("0x2::amm::Swap".into());
+    ev.event_index = Some(0);
+
+    let mut tx_events = TransactionEvents::default();
+    tx_events.events = vec![ev];
+
+    let mut tx = ExecutedTransaction::default();
+    tx.digest = Some(format!("ExecTx-{checkpoint}"));
+    tx.checkpoint = Some(checkpoint);
+    tx.events = Some(tx_events);
+
+    let mut wm = Watermark::default();
+    wm.checkpoint = Some(checkpoint.saturating_sub(1));
+
+    let mut resp1 = SubscribeTransactionsResponse::default();
+    resp1.transaction = Some(tx);
+    resp1.watermark = Some(wm);
+    let payload1 = zstd_compress(&resp1.encode_to_vec());
+
+    let mut wm_tick = Watermark::default();
+    wm_tick.checkpoint = Some(checkpoint);
+    let mut resp2 = SubscribeTransactionsResponse::default();
+    resp2.watermark = Some(wm_tick);
+    let payload2 = zstd_compress(&resp2.encode_to_vec());
+
+    let ch = Channel::ExecutedTransactions.as_str().as_bytes();
+    let mut out = Vec::new();
+    out.push(WIRE_VERSION);
+    out.push(ch.len() as u8);
+    out.extend_from_slice(ch);
+    out.extend_from_slice(&2u16.to_le_bytes()); // count = 2 (tx + watermark tick)
+    out.extend_from_slice(&batch_seq.to_le_bytes());
+    out.extend_from_slice(&1_750_000_002_000u64.to_le_bytes());
+
+    // Entry 1: tx with event
+    out.extend_from_slice(&checkpoint.to_le_bytes());
+    out.extend_from_slice(&checkpoint.saturating_sub(1).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.push(FLAG_ZSTD | FLAG_HAS_EVENTS);
+    out.push(6); // origin
+    out.extend_from_slice(&(payload1.len() as u32).to_le_bytes());
+    out.extend_from_slice(&[0x42u8; 32]);
+    out.extend_from_slice(&payload1);
+
+    // Entry 2: watermark tick
+    out.extend_from_slice(&checkpoint.to_le_bytes());
+    out.extend_from_slice(&checkpoint.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.push(FLAG_ZSTD | FLAG_WATERMARK_TICK);
+    out.push(6); // origin
+    out.extend_from_slice(&(payload2.len() as u32).to_le_bytes());
+    out.extend_from_slice(&[0u8; 32]);
+    out.extend_from_slice(&payload2);
+    out
+}
+
 #[tokio::test]
-async fn e2e_all_three_channels_live_control_and_automatic_reconnect() {
+async fn e2e_all_four_channels_live_control_and_automatic_reconnect() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
 
     let expected_key = "mc1_e2e_secret_key";
     let connect_count = Arc::new(AtomicUsize::new(0));
     let seen_uris: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_subscribes: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
 
     let server_count = Arc::clone(&connect_count);
     let server_uris = Arc::clone(&seen_uris);
+    let server_subscribes = Arc::clone(&seen_subscribes);
 
     let server = tokio::spawn(async move {
         for expected_conn in 1..=2usize {
@@ -166,7 +233,7 @@ async fn e2e_all_three_channels_live_control_and_automatic_reconnect() {
             .unwrap();
 
             if expected_conn == 1 {
-                // Stream all 3 channels on connection #1!
+                // Stream all 4 channels on connection #1!
                 tx.send(Message::Binary(
                     make_checkpoint_frame(Channel::CertifiedCheckpoints, 1001, 10_000, 1).into(),
                 ))
@@ -179,6 +246,11 @@ async fn e2e_all_three_channels_live_control_and_automatic_reconnect() {
                 .unwrap();
                 tx.send(Message::Binary(
                     make_v3_consensus_batch_frame(7, 99, 500, 12, 480).into(),
+                ))
+                .await
+                .unwrap();
+                tx.send(Message::Binary(
+                    make_executed_tx_batch_frame(11, 200_001).into(),
                 ))
                 .await
                 .unwrap();
@@ -199,6 +271,7 @@ async fn e2e_all_three_channels_live_control_and_automatic_reconnect() {
                                     .unwrap();
                             }
                             Some("subscribe") => {
+                                server_subscribes.lock().await.push(v.clone());
                                 let channels = v["channels"].clone();
                                 tx.send(Message::Text(
                                     json!({
@@ -216,7 +289,7 @@ async fn e2e_all_three_channels_live_control_and_automatic_reconnect() {
                                 tx.send(Message::Text(
                                     json!({
                                         "op": "subscribed",
-                                        "channels": ["consensus_blocks"],
+                                        "channels": ["consensus_blocks", "executed_transactions"],
                                         "compression": "zstd"
                                     })
                                     .to_string()
@@ -233,9 +306,9 @@ async fn e2e_all_three_channels_live_control_and_automatic_reconnect() {
                     }
                 }
             } else {
-                // Connection #2 (automatic reconnect!): emit one more consensus batch and wait for client close.
+                // Connection #2 (automatic reconnect!): emit one more executed_tx batch and wait for client close.
                 tx.send(Message::Binary(
-                    make_v3_consensus_batch_frame(8, 99, 501, 12, 481).into(),
+                    make_executed_tx_batch_frame(12, 200_002).into(),
                 ))
                 .await
                 .unwrap();
@@ -250,13 +323,10 @@ async fn e2e_all_three_channels_live_control_and_automatic_reconnect() {
 
     let config = StreamConfig::new(expected_key)
         .endpoint(format!("ws://{addr}/v1/sui/mainnet/stream"))
-        .channels([
-            Channel::CertifiedCheckpoints,
-            Channel::ExecutedCheckpoints,
-            Channel::ConsensusBlocks,
-        ])
+        .channels(Channel::ALL)
         .non_empty(true)
         .authors([12, 42])
+        .has_events(false)
         .ping_interval(None)
         .reconnect(
             ReconnectConfig::default()
@@ -278,11 +348,7 @@ async fn e2e_all_three_channels_live_control_and_automatic_reconnect() {
     assert_eq!(
         ev,
         StreamEvent::Subscribed {
-            channels: vec![
-                Channel::CertifiedCheckpoints,
-                Channel::ExecutedCheckpoints,
-                Channel::ConsensusBlocks,
-            ],
+            channels: Channel::ALL.to_vec(),
             compression: "zstd".into(),
         }
     );
@@ -319,7 +385,25 @@ async fn e2e_all_three_channels_live_control_and_automatic_reconnect() {
         other => panic!("expected ConsensusBatch, got {other:?}"),
     }
 
-    // 5. Live ping/pong
+    // 5. Executed transactions batch (with event + watermark tick)
+    match stream.next().await.unwrap().unwrap() {
+        StreamEvent::ExecutedTxBatch(batch) => {
+            assert_eq!(batch.batch_seq, 11);
+            assert_eq!(batch.transactions.len(), 2);
+            assert!(batch.transactions[0].has_events);
+            assert!(!batch.transactions[0].is_watermark_tick);
+            assert_eq!(batch.transactions[0].events().len(), 1);
+            assert!(batch.transactions[1].is_watermark_tick);
+            assert!(batch.transactions[1].transaction().is_none());
+            let items: Vec<_> = batch.events().collect();
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].checkpoint, 200_001);
+            assert_eq!(items[0].event.module.as_deref(), Some("amm"));
+        }
+        other => panic!("expected ExecutedTxBatch, got {other:?}"),
+    }
+
+    // 6. Live ping/pong
     handle.ping_with_ts(123_456_789).await.unwrap();
     assert_eq!(
         stream.next().await.unwrap().unwrap(),
@@ -328,24 +412,33 @@ async fn e2e_all_three_channels_live_control_and_automatic_reconnect() {
         }
     );
 
-    // 6. Live subscribe_with_filters (change to executed + consensus, non_empty=false, authors=[7])
+    // 7. Live subscribe_with_filters (change to executed + consensus + executed_tx, non_empty=false, authors=[7], has_events=true)
     handle
         .subscribe_with_filters(
-            [Channel::ExecutedCheckpoints, Channel::ConsensusBlocks],
+            [
+                Channel::ExecutedCheckpoints,
+                Channel::ConsensusBlocks,
+                Channel::ExecutedTransactions,
+            ],
             Some(false),
             Some(vec![7]),
+            Some(true),
         )
         .await
         .unwrap();
     assert_eq!(
         stream.next().await.unwrap().unwrap(),
         StreamEvent::Subscribed {
-            channels: vec![Channel::ExecutedCheckpoints, Channel::ConsensusBlocks],
+            channels: vec![
+                Channel::ExecutedCheckpoints,
+                Channel::ConsensusBlocks,
+                Channel::ExecutedTransactions,
+            ],
             compression: "zstd".into(),
         }
     );
 
-    // 7. Live unsubscribe executed_checkpoints -> server drops socket -> client automatically reconnects!
+    // 8. Live unsubscribe executed_checkpoints -> server drops socket -> client automatically reconnects!
     handle
         .unsubscribe([Channel::ExecutedCheckpoints])
         .await
@@ -353,43 +446,49 @@ async fn e2e_all_three_channels_live_control_and_automatic_reconnect() {
     assert_eq!(
         stream.next().await.unwrap().unwrap(),
         StreamEvent::Subscribed {
-            channels: vec![Channel::ConsensusBlocks],
+            channels: vec![Channel::ConsensusBlocks, Channel::ExecutedTransactions],
             compression: "zstd".into(),
         }
     );
 
-    // 8. After automatic reconnect, client receives fresh Subscribed ack + batch_seq=8!
+    // 9. After automatic reconnect, client receives fresh Subscribed ack + batch_seq=12!
     assert_eq!(
         stream.next().await.unwrap().unwrap(),
         StreamEvent::Subscribed {
-            channels: vec![Channel::ConsensusBlocks],
+            channels: vec![Channel::ConsensusBlocks, Channel::ExecutedTransactions],
             compression: "zstd".into(),
         }
     );
     match stream.next().await.unwrap().unwrap() {
-        StreamEvent::ConsensusBatch(batch) => {
-            assert_eq!(batch.batch_seq, 8);
-            assert_eq!(batch.blocks[0].round, 501);
+        StreamEvent::ExecutedTxBatch(batch) => {
+            assert_eq!(batch.batch_seq, 12);
+            assert_eq!(batch.transactions[0].checkpoint, 200_002);
         }
-        other => panic!("expected post-reconnect ConsensusBatch, got {other:?}"),
+        other => panic!("expected post-reconnect ExecutedTxBatch, got {other:?}"),
     }
 
-    // 9. Graceful close stops stream cleanly without further reconnects
+    // 10. Graceful close stops stream cleanly without further reconnects
     handle.close().await.unwrap();
     assert!(stream.next().await.is_none());
 
     server.await.unwrap();
     assert_eq!(connect_count.load(Ordering::SeqCst), 2);
 
-    // Verify reconnect URL reflected the LATEST live subscription state (consensus_blocks, authors=7, non_empty=false)!
+    // Verify live subscribe control JSON included has_events=true.
+    let subs = seen_subscribes.lock().await;
+    assert_eq!(subs.len(), 1);
+    assert_eq!(subs[0]["has_events"], Value::Bool(true));
+
+    // Verify reconnect URL reflected the LATEST live subscription state (consensus_blocks,executed_transactions, authors=7, has_events=1, non_empty=false)!
     let uris = seen_uris.lock().await;
     assert_eq!(uris.len(), 2);
-    assert!(uris[0].contains("channels=certified_checkpoints%2Cexecuted_checkpoints%2Cconsensus_blocks"));
+    assert!(uris[0].contains("channels=certified_checkpoints%2Cexecuted_checkpoints%2Cconsensus_blocks%2Cexecuted_transactions"));
     assert!(uris[0].contains("non_empty=1"));
     assert!(uris[0].contains("authors=12%2C42"));
+    assert!(!uris[0].contains("has_events=1"));
     assert_eq!(
         uris[1],
-        "/v1/sui/mainnet/stream?channels=consensus_blocks&authors=7"
+        "/v1/sui/mainnet/stream?channels=consensus_blocks%2Cexecuted_transactions&authors=7&has_events=1"
     );
 }
 

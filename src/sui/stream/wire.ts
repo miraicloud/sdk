@@ -21,6 +21,9 @@ import {
   type ConsensusBatchEvent,
   type ConsensusBlockEvent,
   type ExecutedCheckpointEvent,
+  type ExecutedEventItem,
+  type ExecutedTxBatchEvent,
+  type ExecutedTxEvent,
   isChannel,
   type PongEvent,
   type ServerErrorEvent,
@@ -31,11 +34,16 @@ import { ZstdDecompressor, type ZstdError } from "../../zstd.js";
 export const WIRE_VERSION = 1;
 export const FLAG_ZSTD = 0x01;
 export const FLAG_HAS_TXS = 0x02;
+export const FLAG_HAS_EVENTS = 0x02;
+export const FLAG_WATERMARK_TICK = 0x04;
 
 export const CHECKPOINT_BODY_HEADER_BYTES = 22;
 export const CONSENSUS_CUSTOMER_BODY_HEADER_BYTES = 14;
 export const CONSENSUS_BLOCK_HEADER_BYTES = 64;
 export const CONSENSUS_MAX_BATCH_COUNT = 20;
+export const EXECUTED_TX_CUSTOMER_BODY_HEADER_BYTES = 14;
+export const EXECUTED_TX_HEADER_BYTES = 56;
+export const EXECUTED_TX_MAX_BATCH_COUNT = 64;
 
 const asciiBytes = (s: string): Uint8Array => {
   const out = new Uint8Array(s.length);
@@ -47,6 +55,7 @@ const CHANNEL_NAME_BYTES: Readonly<Record<Channel, Uint8Array>> = {
   certified_checkpoints: asciiBytes("certified_checkpoints"),
   executed_checkpoints: asciiBytes("executed_checkpoints"),
   consensus_blocks: asciiBytes("consensus_blocks"),
+  executed_transactions: asciiBytes("executed_transactions"),
 };
 
 const bytesEqualAt = (buf: Uint8Array, offset: number, expected: Uint8Array): boolean => {
@@ -97,7 +106,30 @@ export interface RawConsensusBatchFrame {
   readonly entries: ReadonlyArray<RawConsensusBlockEntry>;
 }
 
-export type RawBinaryFrame = RawCheckpointFrame | RawConsensusBatchFrame;
+export interface RawExecutedTxEntry {
+  readonly checkpoint: bigint;
+  readonly watermarkCheckpoint: bigint;
+  readonly eventCount: number;
+  readonly flags: number;
+  readonly hasEvents: boolean;
+  readonly isWatermarkTick: boolean;
+  readonly origin: number;
+  readonly digest: Uint8Array;
+  readonly payload: Uint8Array;
+}
+
+export interface RawExecutedTxBatchFrame {
+  readonly _tag: "RawExecutedTxBatchFrame";
+  readonly channel: "executed_transactions";
+  readonly batchSeq: number;
+  readonly emitMs: number;
+  readonly entries: ReadonlyArray<RawExecutedTxEntry>;
+}
+
+export type RawBinaryFrame =
+  | RawCheckpointFrame
+  | RawConsensusBatchFrame
+  | RawExecutedTxBatchFrame;
 
 const decodeAsciiChannel = (buf: Uint8Array): { readonly channel: Channel; readonly bodyOffset: number } | SuiStreamProtocolError => {
   if (buf.byteLength < 2) {
@@ -134,6 +166,12 @@ const decodeAsciiChannel = (buf: Uint8Array): { readonly channel: Channel; reado
     bytesEqualAt(buf, 2, CHANNEL_NAME_BYTES.consensus_blocks)
   ) {
     return { channel: "consensus_blocks", bodyOffset: 2 + len };
+  }
+  if (
+    len === CHANNEL_NAME_BYTES.executed_transactions.byteLength &&
+    bytesEqualAt(buf, 2, CHANNEL_NAME_BYTES.executed_transactions)
+  ) {
+    return { channel: "executed_transactions", bodyOffset: 2 + len };
   }
   const rawName = new TextDecoder().decode(buf.subarray(2, 2 + len));
   return new SuiStreamProtocolError({
@@ -201,78 +239,171 @@ export const parseBinaryFrame = (buf: Uint8Array): Effect.Effect<RawBinaryFrame,
     });
   }
 
-  // channel === "consensus_blocks"
-  const batchHeaderEnd = bodyOffset + CONSENSUS_CUSTOMER_BODY_HEADER_BYTES;
+  if (channel === "consensus_blocks") {
+    const batchHeaderEnd = bodyOffset + CONSENSUS_CUSTOMER_BODY_HEADER_BYTES;
+    if (buf.byteLength < batchHeaderEnd) {
+      return Effect.fail(
+        new SuiStreamProtocolError({
+          message: `consensus batch frame truncated in 14-byte header (have ${buf.byteLength}, need >= ${batchHeaderEnd})`,
+          channel,
+        }),
+      );
+    }
+    const count = dv.getUint16(bodyOffset, true);
+    if (count < 1 || count > CONSENSUS_MAX_BATCH_COUNT) {
+      return Effect.fail(
+        new SuiStreamProtocolError({
+          message: `consensus batch count ${count} out of range 1..=${CONSENSUS_MAX_BATCH_COUNT}`,
+          channel,
+        }),
+      );
+    }
+    const batchSeq = dv.getUint32(bodyOffset + 2, true);
+    const emitMs = Number(dv.getBigUint64(bodyOffset + 6, true));
+    const entries: RawConsensusBlockEntry[] = [];
+    let off = batchHeaderEnd;
+
+    for (let i = 0; i < count; i++) {
+      if (off + CONSENSUS_BLOCK_HEADER_BYTES > buf.byteLength) {
+        return Effect.fail(
+          new SuiStreamProtocolError({
+            message: `consensus batch truncated at entry ${i}/${count} header`,
+            channel,
+          }),
+        );
+      }
+      const flags = buf[off + 24]!;
+      if ((flags & FLAG_ZSTD) === 0) {
+        return Effect.fail(
+          new SuiStreamProtocolError({
+            message: `consensus block entry ${i} missing mandatory FLAG_ZSTD (flags=0x${flags.toString(16)})`,
+            channel,
+          }),
+        );
+      }
+      const payloadLen = dv.getUint32(off + 28, true);
+      const entryEnd = off + CONSENSUS_BLOCK_HEADER_BYTES + payloadLen;
+      if (entryEnd > buf.byteLength) {
+        return Effect.fail(
+          new SuiStreamProtocolError({
+            message: `consensus block entry ${i} payload truncated (need ${entryEnd}, have ${buf.byteLength})`,
+            channel,
+          }),
+        );
+      }
+      if (payloadLen < 4 || !isZstdFrame(buf, off + CONSENSUS_BLOCK_HEADER_BYTES)) {
+        return Effect.fail(
+          new SuiStreamProtocolError({
+            message: `consensus block entry ${i} payload is not a valid zstd frame (len=${payloadLen})`,
+            channel,
+          }),
+        );
+      }
+      entries.push({
+        epoch: dv.getBigUint64(off, true),
+        round: dv.getUint32(off + 8, true),
+        author: dv.getUint16(off + 12, true),
+        txCount: dv.getUint16(off + 14, true),
+        timestampMs: dv.getBigUint64(off + 16, true),
+        flags,
+        hasTxs: (flags & FLAG_HAS_TXS) !== 0,
+        origin: buf[off + 25]!,
+        reserved: dv.getUint16(off + 26, true),
+        digest: buf.slice(off + 32, off + 64),
+        payload: buf.subarray(off + CONSENSUS_BLOCK_HEADER_BYTES, entryEnd),
+      });
+      off = entryEnd;
+    }
+
+    if (off !== buf.byteLength) {
+      return Effect.fail(
+        new SuiStreamProtocolError({
+          message: `consensus batch frame has ${buf.byteLength - off} trailing byte(s)`,
+          channel,
+        }),
+      );
+    }
+
+    return Effect.succeed({
+      _tag: "RawConsensusBatchFrame",
+      channel,
+      batchSeq,
+      emitMs,
+      entries,
+    });
+  }
+
+  // channel === "executed_transactions"
+  const batchHeaderEnd = bodyOffset + EXECUTED_TX_CUSTOMER_BODY_HEADER_BYTES;
   if (buf.byteLength < batchHeaderEnd) {
     return Effect.fail(
       new SuiStreamProtocolError({
-        message: `consensus batch frame truncated in 14-byte header (have ${buf.byteLength}, need >= ${batchHeaderEnd})`,
+        message: `executed_transactions batch frame truncated in 14-byte header (have ${buf.byteLength}, need >= ${batchHeaderEnd})`,
         channel,
       }),
     );
   }
   const count = dv.getUint16(bodyOffset, true);
-  if (count < 1 || count > CONSENSUS_MAX_BATCH_COUNT) {
+  if (count < 1 || count > EXECUTED_TX_MAX_BATCH_COUNT) {
     return Effect.fail(
       new SuiStreamProtocolError({
-        message: `consensus batch count ${count} out of range 1..=${CONSENSUS_MAX_BATCH_COUNT}`,
+        message: `executed_transactions batch count ${count} out of range 1..=${EXECUTED_TX_MAX_BATCH_COUNT}`,
         channel,
       }),
     );
   }
   const batchSeq = dv.getUint32(bodyOffset + 2, true);
   const emitMs = Number(dv.getBigUint64(bodyOffset + 6, true));
-  const entries: RawConsensusBlockEntry[] = [];
+  const entries: RawExecutedTxEntry[] = [];
   let off = batchHeaderEnd;
 
   for (let i = 0; i < count; i++) {
-    if (off + CONSENSUS_BLOCK_HEADER_BYTES > buf.byteLength) {
+    if (off + EXECUTED_TX_HEADER_BYTES > buf.byteLength) {
       return Effect.fail(
         new SuiStreamProtocolError({
-          message: `consensus batch truncated at entry ${i}/${count} header`,
+          message: `executed_transactions batch truncated at entry ${i}/${count} header`,
           channel,
         }),
       );
     }
-    const flags = buf[off + 24]!;
+    const flags = buf[off + 18]!;
     if ((flags & FLAG_ZSTD) === 0) {
       return Effect.fail(
         new SuiStreamProtocolError({
-          message: `consensus block entry ${i} missing mandatory FLAG_ZSTD (flags=0x${flags.toString(16)})`,
+          message: `executed_transactions entry ${i} missing mandatory FLAG_ZSTD (flags=0x${flags.toString(16)})`,
           channel,
         }),
       );
     }
-    const payloadLen = dv.getUint32(off + 28, true);
-    const entryEnd = off + CONSENSUS_BLOCK_HEADER_BYTES + payloadLen;
+    const payloadLen = dv.getUint32(off + 20, true);
+    const payloadStart = off + EXECUTED_TX_HEADER_BYTES;
+    const entryEnd = payloadStart + payloadLen;
     if (entryEnd > buf.byteLength) {
       return Effect.fail(
         new SuiStreamProtocolError({
-          message: `consensus block entry ${i} payload truncated (need ${entryEnd}, have ${buf.byteLength})`,
+          message: `executed_transactions entry ${i} payload truncated (need ${entryEnd}, have ${buf.byteLength})`,
           channel,
         }),
       );
     }
-    if (payloadLen < 4 || !isZstdFrame(buf, off + CONSENSUS_BLOCK_HEADER_BYTES)) {
+    if (payloadLen < 4 || !isZstdFrame(buf, payloadStart)) {
       return Effect.fail(
         new SuiStreamProtocolError({
-          message: `consensus block entry ${i} payload is not a valid zstd frame (len=${payloadLen})`,
+          message: `executed_transactions entry ${i} payload is not a valid zstd frame (len=${payloadLen})`,
           channel,
         }),
       );
     }
     entries.push({
-      epoch: dv.getBigUint64(off, true),
-      round: dv.getUint32(off + 8, true),
-      author: dv.getUint16(off + 12, true),
-      txCount: dv.getUint16(off + 14, true),
-      timestampMs: dv.getBigUint64(off + 16, true),
+      checkpoint: dv.getBigUint64(off, true),
+      watermarkCheckpoint: dv.getBigUint64(off + 8, true),
+      eventCount: dv.getUint16(off + 16, true),
       flags,
-      hasTxs: (flags & FLAG_HAS_TXS) !== 0,
-      origin: buf[off + 25]!,
-      reserved: dv.getUint16(off + 26, true),
-      digest: buf.slice(off + 32, off + 64),
-      payload: buf.subarray(off + CONSENSUS_BLOCK_HEADER_BYTES, entryEnd),
+      hasEvents: (flags & FLAG_HAS_EVENTS) !== 0,
+      isWatermarkTick: (flags & FLAG_WATERMARK_TICK) !== 0,
+      origin: buf[off + 19]!,
+      digest: buf.slice(off + 24, off + 56),
+      payload: buf.subarray(payloadStart, entryEnd),
     });
     off = entryEnd;
   }
@@ -280,14 +411,14 @@ export const parseBinaryFrame = (buf: Uint8Array): Effect.Effect<RawBinaryFrame,
   if (off !== buf.byteLength) {
     return Effect.fail(
       new SuiStreamProtocolError({
-        message: `consensus batch frame has ${buf.byteLength - off} trailing byte(s)`,
+        message: `executed_transactions batch frame has ${buf.byteLength - off} trailing byte(s)`,
         channel,
       }),
     );
   }
 
   return Effect.succeed({
-    _tag: "RawConsensusBatchFrame",
+    _tag: "RawExecutedTxBatchFrame",
     channel,
     batchSeq,
     emitMs,
@@ -310,6 +441,42 @@ const decodeProtobufCheckpoint = (
       }),
   });
 
+const decodeProtobufTransaction = (
+  raw: Uint8Array,
+): Effect.Effect<GrpcTypes.SubscribeTransactionsResponse, SuiStreamDecodeError> =>
+  Effect.try({
+    try: () => GrpcTypes.SubscribeTransactionsResponse.fromBinary(raw),
+    catch: (cause) =>
+      new SuiStreamDecodeError({
+        message: `failed to decode SubscribeTransactionsResponse protobuf: ${cause instanceof Error ? cause.message : String(cause)}`,
+        channel: "executed_transactions",
+        format: "protobuf",
+        cause,
+      }),
+  });
+
+/** Flatten all Move events emitted across an `ExecutedTxBatchEvent` (skipping watermark ticks and zero-event txs). */
+export const flattenExecutedEvents = (batch: ExecutedTxBatchEvent): ReadonlyArray<ExecutedEventItem> => {
+  const items: ExecutedEventItem[] = [];
+  for (const tx of batch.transactions) {
+    if (tx.transaction === undefined || tx.events.length === 0) continue;
+    const transaction = tx.transaction;
+    for (let i = 0; i < tx.events.length; i++) {
+      const event = tx.events[i]!;
+      items.push({
+        checkpoint: tx.checkpoint,
+        watermarkCheckpoint: tx.watermarkCheckpoint,
+        txDigest: tx.digest,
+        txDigestHex: tx.digestHex,
+        eventIndex: event.eventIndex ?? i,
+        event,
+        transaction,
+      });
+    }
+  }
+  return items;
+};
+
 const mapZstdError =
   (channel: Channel) =>
   (err: ZstdError): SuiStreamDecompressionError =>
@@ -323,7 +490,7 @@ const mapZstdError =
 export const decodeBinaryFrame: (
   buf: Uint8Array,
 ) => Effect.Effect<
-  CertifiedCheckpointEvent | ExecutedCheckpointEvent | ConsensusBatchEvent,
+  CertifiedCheckpointEvent | ExecutedCheckpointEvent | ConsensusBatchEvent | ExecutedTxBatchEvent,
   SuiStreamProtocolError | SuiStreamDecompressionError | SuiStreamDecodeError,
   ZstdDecompressor
 > = Effect.fn("SuiStream.decodeBinaryFrame")(function* (buf: Uint8Array) {
@@ -350,34 +517,68 @@ export const decodeBinaryFrame: (
     return { _tag: "ExecutedCheckpoint", ...base } satisfies ExecutedCheckpointEvent;
   }
 
-  const blocks: ConsensusBlockEvent[] = [];
+  if (frame._tag === "RawConsensusBatchFrame") {
+    const blocks: ConsensusBlockEvent[] = [];
+    for (const entry of frame.entries) {
+      const rawBcs = yield* zstd
+        .decompress(entry.payload, frame.channel)
+        .pipe(Effect.mapError(mapZstdError(frame.channel)));
+      const block = yield* decodeSignedBlock(rawBcs, frame.channel);
+      blocks.push({
+        epoch: entry.epoch,
+        round: entry.round,
+        author: entry.author,
+        txCount: entry.txCount,
+        timestampMs: entry.timestampMs,
+        hasTxs: entry.hasTxs,
+        origin: entry.origin,
+        digest: entry.digest,
+        digestHex: bytesToHex(entry.digest),
+        compressedBytes: entry.payload.byteLength,
+        rawBytes: rawBcs.byteLength,
+        block,
+      });
+    }
+
+    return {
+      _tag: "ConsensusBatch",
+      batchSeq: frame.batchSeq,
+      emitMs: frame.emitMs,
+      blocks,
+    } satisfies ConsensusBatchEvent;
+  }
+
+  const transactions: ExecutedTxEvent[] = [];
   for (const entry of frame.entries) {
-    const rawBcs = yield* zstd
+    const raw = yield* zstd
       .decompress(entry.payload, frame.channel)
       .pipe(Effect.mapError(mapZstdError(frame.channel)));
-    const block = yield* decodeSignedBlock(rawBcs, frame.channel);
-    blocks.push({
-      epoch: entry.epoch,
-      round: entry.round,
-      author: entry.author,
-      txCount: entry.txCount,
-      timestampMs: entry.timestampMs,
-      hasTxs: entry.hasTxs,
+    const response = yield* decodeProtobufTransaction(raw);
+    transactions.push({
+      checkpoint: entry.checkpoint,
+      watermarkCheckpoint: entry.watermarkCheckpoint,
+      eventCount: entry.eventCount,
+      hasEvents: entry.hasEvents,
+      isWatermarkTick: entry.isWatermarkTick,
       origin: entry.origin,
       digest: entry.digest,
       digestHex: bytesToHex(entry.digest),
-      compressedBytes: entry.payload.byteLength,
-      rawBytes: rawBcs.byteLength,
-      block,
+      compressedLen: entry.payload.byteLength,
+      rawLen: raw.byteLength,
+      response,
+      transaction: response.transaction,
+      watermark: response.watermark,
+      events: response.transaction?.events?.events ?? [],
     });
   }
 
   return {
-    _tag: "ConsensusBatch",
+    _tag: "ExecutedTxBatch",
+    channel: "executed_transactions",
     batchSeq: frame.batchSeq,
     emitMs: frame.emitMs,
-    blocks,
-  } satisfies ConsensusBatchEvent;
+    transactions,
+  } satisfies ExecutedTxBatchEvent;
 });
 
 /** Parse a server JSON control frame (`subscribed`, `pong`, `error`). */

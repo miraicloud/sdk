@@ -52,6 +52,7 @@ struct SubscriptionState {
     channels: Vec<Channel>,
     non_empty: bool,
     authors: Vec<u16>,
+    has_events: bool,
 }
 
 impl SubscriptionState {
@@ -60,6 +61,7 @@ impl SubscriptionState {
             channels: dedup_channels(config.channels.iter().copied()),
             non_empty: config.non_empty,
             authors: dedup_authors(config.authors.iter().copied()),
+            has_events: config.has_events,
         }
     }
 
@@ -68,6 +70,7 @@ impl SubscriptionState {
         channels: Vec<Channel>,
         non_empty: Option<bool>,
         authors: Option<Vec<u16>>,
+        has_events: Option<bool>,
     ) {
         self.channels = dedup_channels(channels);
         if let Some(ne) = non_empty {
@@ -75,6 +78,9 @@ impl SubscriptionState {
         }
         if let Some(a) = authors {
             self.authors = dedup_authors(a);
+        }
+        if let Some(he) = has_events {
+            self.has_events = he;
         }
     }
 
@@ -94,6 +100,7 @@ enum ControlCommand {
         channels: Vec<Channel>,
         non_empty: Option<bool>,
         authors: Option<Vec<u16>>,
+        has_events: Option<bool>,
     },
     Unsubscribe {
         channels: Option<Vec<Channel>>,
@@ -111,6 +118,7 @@ impl ControlCommand {
                 channels,
                 non_empty,
                 authors,
+                has_events,
             } => {
                 let mut obj = Map::new();
                 obj.insert("op".into(), Value::String("subscribe".into()));
@@ -135,6 +143,9 @@ impl ControlCommand {
                             Value::Array(list.iter().map(|&a| Value::from(a)).collect()),
                         );
                     }
+                }
+                if let Some(he) = has_events {
+                    obj.insert("has_events".into(), Value::Bool(*he));
                 }
                 Some(Value::Object(obj).to_string())
             }
@@ -194,6 +205,12 @@ impl SuiStreamBuilder {
     /// Filter `consensus_blocks` to blocks produced by the given validator authority indices.
     pub fn authors(mut self, authors: impl IntoIterator<Item = u16>) -> Self {
         self.config = self.config.authors(authors);
+        self
+    }
+
+    /// Filter `executed_transactions` to transactions emitting at least one Move event (`?has_events=1`).
+    pub fn has_events(mut self, has_events: bool) -> Self {
+        self.config = self.config.has_events(has_events);
         self
     }
 
@@ -287,7 +304,7 @@ pub struct StreamHandle {
 }
 
 impl StreamHandle {
-    /// Replace the active channel subscription set (preserving existing consensus filters).
+    /// Replace the active channel subscription set (preserving existing channel filters).
     pub async fn subscribe(
         &self,
         channels: impl IntoIterator<Item = Channel>,
@@ -297,26 +314,30 @@ impl StreamHandle {
                 channels: dedup_channels(channels),
                 non_empty: None,
                 authors: None,
+                has_events: None,
             })
             .await
             .map_err(|_| StreamError::Closed)
     }
 
-    /// Replace the active channel subscription set and optionally update `consensus_blocks` filters.
+    /// Replace the active channel subscription set and optionally update `consensus_blocks`
+    /// (`non_empty`, `authors`) and `executed_transactions` (`has_events`) filters.
     ///
     /// Pass `authors: Some(vec![])` to clear a previously set validator author allowlist
-    /// (serialized on the wire as `"authors": null`), or `authors: None` to leave it unchanged.
+    /// (serialized on the wire as `"authors": null`), or `None` to leave any filter unchanged.
     pub async fn subscribe_with_filters(
         &self,
         channels: impl IntoIterator<Item = Channel>,
         non_empty: Option<bool>,
         authors: Option<Vec<u16>>,
+        has_events: Option<bool>,
     ) -> Result<(), StreamError> {
         self.tx
             .send(ControlCommand::Subscribe {
                 channels: dedup_channels(channels),
                 non_empty,
                 authors: authors.map(dedup_authors),
+                has_events,
             })
             .await
             .map_err(|_| StreamError::Closed)
@@ -369,7 +390,12 @@ async fn open_ws(
     config: &StreamConfig,
     state: &SubscriptionState,
 ) -> Result<WsStream, StreamError> {
-    let url = config.build_ws_url(&state.channels, state.non_empty, &state.authors)?;
+    let url = config.build_ws_url(
+        &state.channels,
+        state.non_empty,
+        &state.authors,
+        state.has_events,
+    )?;
     let mut request = url.as_str().into_client_request()?;
 
     let auth_header = HeaderValue::from_str(&format!("Bearer {}", config.api_key)).map_err(|e| {
@@ -466,8 +492,8 @@ async fn run_driver(
                                 None => {
                                     handle_alive = false;
                                 }
-                                Some(ControlCommand::Subscribe { channels, non_empty, authors }) => {
-                                    state.apply_subscribe(channels, non_empty, authors);
+                                Some(ControlCommand::Subscribe { channels, non_empty, authors, has_events }) => {
+                                    state.apply_subscribe(channels, non_empty, authors, has_events);
                                 }
                                 Some(ControlCommand::Unsubscribe { channels }) => {
                                     state.apply_unsubscribe(channels.as_deref());
@@ -565,8 +591,8 @@ async fn run_session(
                     Some(cmd) => {
                         let wire_text = cmd.to_json_text();
                         match cmd {
-                            ControlCommand::Subscribe { channels, non_empty, authors } => {
-                                state.apply_subscribe(channels, non_empty, authors);
+                            ControlCommand::Subscribe { channels, non_empty, authors, has_events } => {
+                                state.apply_subscribe(channels, non_empty, authors, has_events);
                             }
                             ControlCommand::Unsubscribe { channels } => {
                                 state.apply_unsubscribe(channels.as_deref());

@@ -29,7 +29,7 @@ export class SuiStreamDecompressionError extends Data.TaggedError("SuiStreamDeco
   readonly cause?: unknown;
 }> {}
 
-/** Protobuf (`SubscribeCheckpointsResponse`), BCS (`SignedBlock`), or JSON control decode failure. */
+/** Protobuf (`SubscribeCheckpointsResponse`, `SubscribeTransactionsResponse`), BCS (`SignedBlock`), or JSON control decode failure. */
 export class SuiStreamDecodeError extends Data.TaggedError("SuiStreamDecodeError")<{
   readonly message: string;
   readonly channel?: string | undefined;

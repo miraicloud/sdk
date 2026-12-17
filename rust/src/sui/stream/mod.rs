@@ -1,13 +1,15 @@
-//! Typed async Rust client for MiraiCloud's unified 3-channel Sui Mainnet stream
+//! Typed async Rust client for MiraiCloud's unified 4-channel Sui Mainnet stream
 //! (`wss://api.mirai.cloud/v1/sui/mainnet/stream`).
 //!
-//! Multiplexes all three self-describing zstd-compressed Sui channels over a single WebSocket:
+//! Multiplexes all four self-describing zstd-compressed Sui channels over a single WebSocket:
 //! - [`Channel::CertifiedCheckpoints`] (`"certified_checkpoints"`) — decoded into
 //!   [`sui_rpc::proto::sui::rpc::v2::SubscribeCheckpointsResponse`]
 //! - [`Channel::ExecutedCheckpoints`] (`"executed_checkpoints"`) — decoded into
 //!   [`sui_rpc::proto::sui::rpc::v2::SubscribeCheckpointsResponse`]
 //! - [`Channel::ConsensusBlocks`] (`"consensus_blocks"`) — decoded into typed Mysticeti
 //!   [`SignedBlock`] (`BlockVersion::{V1, V2, V3}`)
+//! - [`Channel::ExecutedTransactions`] (`"executed_transactions"`) — decoded into
+//!   [`sui_rpc::proto::sui::rpc::v2::SubscribeTransactionsResponse`]
 
 pub mod bcs_block;
 pub mod client;
@@ -27,6 +29,9 @@ pub use config::{
     ReconnectConfig, StreamConfig, StreamConfigBuilder,
 };
 pub use error::StreamError;
-pub use event::{CheckpointEvent, ConsensusBatchEvent, ConsensusBlockEvent, StreamEvent};
+pub use event::{
+    CheckpointEvent, ConsensusBatchEvent, ConsensusBlockEvent, ExecutedEventItem,
+    ExecutedTxBatchEvent, ExecutedTxEvent, StreamEvent,
+};
 pub use sui_rpc;
 pub use wire::FrameDecoder;
