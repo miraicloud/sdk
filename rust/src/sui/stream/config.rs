@@ -5,7 +5,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::error::StreamError;
+use super::error::StreamError;
 
 /// Default MiraiCloud unified Sui mainnet WebSocket stream endpoint.
 pub const DEFAULT_ENDPOINT: &str = "wss://api.mirai.cloud/v1/sui/mainnet/stream";
@@ -189,7 +189,7 @@ impl ReconnectConfig {
     }
 }
 
-/// Configuration for [`crate::SuiStreamClient::connect`].
+/// Configuration for [`super::SuiStreamClient::connect`].
 #[derive(Clone)]
 pub struct StreamConfig {
     /// MiraiCloud API key (sent via `Authorization: Bearer <api_key>`).

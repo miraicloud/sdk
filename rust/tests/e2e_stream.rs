@@ -3,8 +3,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use miraicloud_sui_stream::wire::{FLAG_HAS_TXS, FLAG_ZSTD, WIRE_VERSION};
-use miraicloud_sui_stream::{
+use miraicloud::MiraiCloud;
+use miraicloud::sui::stream::wire::{FLAG_HAS_TXS, FLAG_ZSTD, WIRE_VERSION};
+use miraicloud::sui::stream::{
     BlockVersion, Channel, ReconnectConfig, StreamConfig, StreamError, StreamEvent,
     SuiStreamClient, compute_block_digest,
 };
@@ -479,4 +480,71 @@ async fn e2e_close_4429_and_http_429_terminate_without_reconnecting() {
     let res2 = SuiStreamClient::connect(config2).await;
     assert!(matches!(res2, Err(StreamError::Auth(msg)) if msg.contains("429")));
     server2.await.unwrap();
+}
+
+#[tokio::test]
+async fn e2e_miraicloud_platform_client_sui_stream_builder() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let seen_uri = Arc::new(Mutex::new(String::new()));
+    let seen_auth = Arc::new(Mutex::new(String::new()));
+    let uri_clone = seen_uri.clone();
+    let auth_clone = seen_auth.clone();
+
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = accept_hdr_async(tcp, |req: &Request, resp: Response| {
+            *uri_clone.try_lock().unwrap() = req.uri().to_string();
+            if let Some(auth) = req.headers().get("authorization") {
+                *auth_clone.try_lock().unwrap() = auth.to_str().unwrap_or_default().to_owned();
+            }
+            Ok(resp)
+        })
+        .await
+        .unwrap();
+
+        ws.send(Message::Text(
+            json!({
+                "op": "subscribed",
+                "channels": ["consensus_blocks", "certified_checkpoints"],
+                "compression": "zstd"
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        ws.send(Message::Binary(
+            make_checkpoint_frame(Channel::CertifiedCheckpoints, 42, 1_760_000_000_000, 1).into(),
+        ))
+        .await
+        .unwrap();
+        let _ = ws.next().await;
+    });
+
+    let client = MiraiCloud::new("mc1_platform_e2e").with_base_url(format!("http://{addr}/"));
+    let (mut stream, handle) = client
+        .sui()
+        .stream([Channel::ConsensusBlocks, Channel::CertifiedCheckpoints])
+        .non_empty(true)
+        .reconnect(ReconnectConfig::disabled())
+        .ping_interval(None)
+        .connect()
+        .await
+        .unwrap();
+
+    let ev1 = stream.next().await.unwrap().unwrap();
+    assert!(matches!(ev1, StreamEvent::Subscribed { .. }));
+    let ev2 = stream.next().await.unwrap().unwrap();
+    assert!(matches!(ev2, StreamEvent::CertifiedCheckpoint(cp) if cp.seq == 42));
+
+    handle.close().await.unwrap();
+    server.await.unwrap();
+
+    assert_eq!(
+        *seen_uri.lock().await,
+        "/v1/sui/mainnet/stream?channels=consensus_blocks%2Ccertified_checkpoints&non_empty=1"
+    );
+    assert_eq!(*seen_auth.lock().await, "Bearer mc1_platform_e2e");
 }

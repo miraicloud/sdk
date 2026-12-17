@@ -14,10 +14,10 @@ use serde_json::Value;
 use sui_rpc::proto::sui::rpc::v2::SubscribeCheckpointsResponse;
 use zstd_safe::{DCtx, InBuffer, OutBuffer, ResetDirective, get_error_name, get_frame_content_size};
 
-use crate::bcs_block::SignedBlock;
-use crate::config::{Channel, DEFAULT_MAX_DECOMPRESSED_BYTES};
-use crate::error::StreamError;
-use crate::event::{CheckpointEvent, ConsensusBatchEvent, ConsensusBlockEvent, StreamEvent};
+use super::bcs_block::SignedBlock;
+use super::config::{Channel, DEFAULT_MAX_DECOMPRESSED_BYTES};
+use super::error::StreamError;
+use super::event::{CheckpointEvent, ConsensusBatchEvent, ConsensusBlockEvent, StreamEvent};
 
 /// Customer wire protocol version byte.
 pub const WIRE_VERSION: u8 = 1;

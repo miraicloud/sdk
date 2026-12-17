@@ -11,7 +11,7 @@ import { Effect } from "effect";
 import { bytesToHex, decodeSignedBlock } from "./bcs.js";
 import {
   SuiStreamDecodeError,
-  type SuiStreamDecompressionError,
+  SuiStreamDecompressionError,
   SuiStreamProtocolError,
 } from "./errors.js";
 import {
@@ -26,7 +26,7 @@ import {
   type ServerErrorEvent,
   type SubscribedEvent,
 } from "./types.js";
-import { ZstdDecompressor } from "./zstd.js";
+import { ZstdDecompressor, type ZstdError } from "../../zstd.js";
 
 export const WIRE_VERSION = 1;
 export const FLAG_ZSTD = 0x01;
@@ -310,6 +310,15 @@ const decodeProtobufCheckpoint = (
       }),
   });
 
+const mapZstdError =
+  (channel: Channel) =>
+  (err: ZstdError): SuiStreamDecompressionError =>
+    new SuiStreamDecompressionError({
+      message: err.message,
+      channel,
+      cause: err.cause ?? err,
+    });
+
 /** Parse, zstd-decompress, and fully decode a customer-facing binary frame into typed structs. */
 export const decodeBinaryFrame: (
   buf: Uint8Array,
@@ -322,7 +331,9 @@ export const decodeBinaryFrame: (
   const frame = yield* parseBinaryFrame(buf);
 
   if (frame._tag === "RawCheckpointFrame") {
-    const raw = yield* zstd.decompress(frame.payload, frame.channel);
+    const raw = yield* zstd
+      .decompress(frame.payload, frame.channel)
+      .pipe(Effect.mapError(mapZstdError(frame.channel)));
     const response = yield* decodeProtobufCheckpoint(raw, frame.channel);
     const base = {
       seq: frame.seq,
@@ -341,7 +352,9 @@ export const decodeBinaryFrame: (
 
   const blocks: ConsensusBlockEvent[] = [];
   for (const entry of frame.entries) {
-    const rawBcs = yield* zstd.decompress(entry.payload, frame.channel);
+    const rawBcs = yield* zstd
+      .decompress(entry.payload, frame.channel)
+      .pipe(Effect.mapError(mapZstdError(frame.channel)));
     const block = yield* decodeSignedBlock(rawBcs, frame.channel);
     blocks.push({
       epoch: entry.epoch,

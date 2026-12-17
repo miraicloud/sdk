@@ -1,11 +1,12 @@
 /**
- * Comprehensive unit + local Bun WebSocket E2E test suite for `@miraicloud/sdk/sui-stream`.
+ * Comprehensive unit + local Bun WebSocket E2E test suite for `@miraicloud/sdk/sui/stream`.
  */
 
 import { describe, expect, test } from "bun:test";
 import { GrpcTypes } from "@mysten/sui/grpc";
 import { Duration, Effect, Exit, Layer, Redacted, Schedule, Scope, Stream } from "effect";
 import * as RootSdk from "../src/index.js";
+import * as SuiSdk from "../src/sui/index.js";
 import {
   type BlockVersion,
   buildStreamUrl,
@@ -25,7 +26,7 @@ import {
   SuiStreamServerError,
   WIRE_VERSION,
   ZstdDecompressor,
-} from "../src/sui-stream/index.js";
+} from "../src/sui/stream/index.js";
 
 // ---- Test binary & BCS encoders (matching sui-tree/consensus/core/src/block.rs & api/chains/sui/services/v1/sui-stream/src/wire.ts) ----
 
@@ -1230,14 +1231,16 @@ describe("SuiStream E2E against local Bun WebSocket server", () => {
     }
   });
 
-  test("root @miraicloud/sdk re-exports SuiStream service, namespace, and tagged error classes", () => {
+  test("root @miraicloud/sdk and @miraicloud/sdk/sui expose unified platform & SuiStream services", () => {
     expect(RootSdk.SuiStream).toBe(SuiStream);
     expect(RootSdk.SuiStreamConfig).toBe(SuiStreamConfig);
     expect(RootSdk.ZstdDecompressor).toBe(ZstdDecompressor);
-    expect(RootSdk.SuiStreamConnectionError).toBe(SuiStreamConnectionError);
-    expect(RootSdk.SuiStreamServerError).toBe(SuiStreamServerError);
-    expect(RootSdk.SuiStreamSdk.SuiStream).toBe(SuiStream);
-    expect(RootSdk.SuiStreamSdk.SuiStreamConfig).toBe(SuiStreamConfig);
+    expect(RootSdk.Sui.SuiStream).toBe(SuiStream);
+    expect(RootSdk.Sui.Stream.SuiStream).toBe(SuiStream);
+    expect(RootSdk.Sui.SuiStreamConnectionError).toBe(SuiStreamConnectionError);
+    expect(RootSdk.Sui.SuiStreamServerError).toBe(SuiStreamServerError);
+    expect(SuiSdk.SuiStream).toBe(SuiStream);
+    expect(SuiSdk.Stream.SuiStreamConfig).toBe(SuiStreamConfig);
     // Compile-time type check that SuiStreamEvent & SuiStreamError unions are exported cleanly.
     const _ev: SuiStreamEvent = { _tag: "Pong", ts: 1 };
     const _err: SuiStreamError = new SuiStreamConnectionError({ message: "test" });

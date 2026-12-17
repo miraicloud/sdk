@@ -1,0 +1,69 @@
+[package]
+name = "miraicloud"
+version = "0.1.0"
+description = "Official Rust SDK for mirai.cloud"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+repository = "https://github.com/miraicloud/sdk"
+homepage = "https://mirai.cloud"
+readme = "../README.md"
+
+[features]
+default = ["sui-stream"]
+sui = ["sui-stream"]
+sui-stream = [
+  "dep:blake2",
+  "dep:bytes",
+  "dep:futures-core",
+  "dep:futures-util",
+  "dep:http",
+  "dep:prost",
+  "dep:rustls",
+  "dep:serde",
+  "dep:serde_json",
+  "dep:sui-rpc",
+  "dep:thiserror",
+  "dep:tokio",
+  "dep:tokio-tungstenite",
+  "dep:tracing",
+  "dep:url",
+  "dep:zstd-safe",
+]
+
+[dependencies]
+blake2 = { version = "0.10", optional = true }
+bytes = { version = "1.9", optional = true }
+futures-core = { version = "0.3", optional = true }
+futures-util = { version = "0.3", optional = true }
+http = { version = "1.2", optional = true }
+prost = { version = "0.14", default-features = false, features = ["std"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"], optional = true }
+serde = { version = "1.0", features = ["derive"], optional = true }
+serde_json = { version = "1.0", optional = true }
+sui-rpc = { git = "https://github.com/MystenLabs/sui-rust-sdk.git", rev = "e0130f12015041c2ae15cd57443fbee141d789e9", optional = true }
+thiserror = { version = "2.0", optional = true }
+tokio = { version = "1.43", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "signal", "fs", "macros"], optional = true }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"], optional = true }
+tracing = { version = "0.1", optional = true }
+url = { version = "2.5", optional = true }
+zstd-safe = { version = "7.2", features = ["std"], optional = true }
+
+[dev-dependencies]
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+
+[[example]]
+name = "sui_stream"
+required-features = ["sui-stream"]
+
+[[test]]
+name = "bcs_signed_block"
+required-features = ["sui-stream"]
+
+[[test]]
+name = "e2e_stream"
+required-features = ["sui-stream"]
+
+[[test]]
+name = "wire_and_decode"
+required-features = ["sui-stream"]

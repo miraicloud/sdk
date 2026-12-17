@@ -35,7 +35,7 @@ pub enum StreamError {
     #[error("authentication error: {0}")]
     Auth(String),
 
-    /// Invalid client configuration provided to [`crate::StreamConfig`].
+    /// Invalid client configuration provided to [`super::StreamConfig`].
     #[error("invalid configuration: {0}")]
     InvalidConfig(String),
 }

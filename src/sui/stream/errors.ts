@@ -1,5 +1,5 @@
 /**
- * Typed `Data.TaggedError` hierarchy for `@miraicloud/sdk/sui-stream`.
+ * Typed `Data.TaggedError` hierarchy for `@miraicloud/sdk/sui/stream`.
  *
  * Every failure mode carries a distinct `_tag` so callers can handle errors
  * exhaustively with `Effect.catchTag(...)` and `Stream.catchTag(...)`.

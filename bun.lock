@@ -14,6 +14,9 @@
         "@mysten/sui": "^2.36.0",
         "effect": "^4.2.0",
       },
+      "optionalPeers": [
+        "@mysten/sui",
+      ],
     },
   },
   "packages": {

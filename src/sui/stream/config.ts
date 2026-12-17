@@ -4,11 +4,15 @@
  */
 
 import { Context, Duration, Effect, Layer, Redacted, Schedule } from "effect";
+import { DEFAULT_WS_BASE_URL, MiraiCloudConfig } from "../../config.js";
 import { isRetryableError, type SuiStreamError } from "./errors.js";
 import type { ConnectOptions } from "./types.js";
 
+/** WebSocket path for MiraiCloud unified Sui mainnet streaming. */
+export const DEFAULT_SUI_STREAM_PATH = "/v1/sui/mainnet/stream";
+
 /** Default production WebSocket endpoint for MiraiCloud unified Sui mainnet streaming. */
-export const DEFAULT_SUI_STREAM_ENDPOINT = "wss://api.mirai.cloud/v1/sui/mainnet/stream";
+export const DEFAULT_SUI_STREAM_ENDPOINT = `${DEFAULT_WS_BASE_URL}${DEFAULT_SUI_STREAM_PATH}`;
 
 /** Minimal event payload shape accepted by `WebSocketLike` listeners (compatible with DOM `Event` and test doubles). */
 export interface WebSocketEventLike {
@@ -68,6 +72,15 @@ export interface SuiStreamConfigShape {
 export interface SuiStreamConfigInput {
   readonly endpoint?: string | undefined;
   readonly apiKey: Redacted.Redacted<string>;
+  readonly authMode?: AuthMode | undefined;
+  readonly reconnectSchedule?: Schedule.Schedule<unknown, SuiStreamError> | undefined;
+  readonly pingInterval?: Duration.Input | undefined;
+  readonly webSocketFactory?: WebSocketFactory | undefined;
+}
+
+/** Optional per-service overrides when deriving `SuiStreamConfig` from `MiraiCloudConfig`. */
+export interface SuiStreamConfigOverrides {
+  readonly endpoint?: string | undefined;
   readonly authMode?: AuthMode | undefined;
   readonly reconnectSchedule?: Schedule.Schedule<unknown, SuiStreamError> | undefined;
   readonly pingInterval?: Duration.Input | undefined;
@@ -148,7 +161,7 @@ export const shouldUseQueryApiKey = (config: SuiStreamConfigShape): boolean => {
 
 /** Effect v4 service tag for `SuiStream` configuration. */
 export class SuiStreamConfig extends Context.Service<SuiStreamConfig, SuiStreamConfigShape>()(
-  "@miraicloud/sdk/sui-stream/SuiStreamConfig",
+  "@miraicloud/sdk/sui/stream/SuiStreamConfig",
 ) {
   static readonly layer = (input: SuiStreamConfigInput): Layer.Layer<SuiStreamConfig> =>
     Layer.succeed(SuiStreamConfig, {
@@ -159,4 +172,26 @@ export class SuiStreamConfig extends Context.Service<SuiStreamConfig, SuiStreamC
       pingInterval: input.pingInterval,
       webSocketFactory: input.webSocketFactory,
     });
+
+  /**
+   * Derive `SuiStreamConfig` from shared `MiraiCloudConfig` (`apiKey` and
+   * `${wsBaseUrl}/v1/sui/mainnet/stream`), with optional per-service overrides.
+   */
+  static readonly fromPlatform = (
+    overrides?: SuiStreamConfigOverrides,
+  ): Layer.Layer<SuiStreamConfig, never, MiraiCloudConfig> =>
+    Layer.effect(
+      SuiStreamConfig,
+      Effect.gen(function* () {
+        const platform = yield* MiraiCloudConfig;
+        return {
+          endpoint: overrides?.endpoint ?? `${platform.wsBaseUrl}${DEFAULT_SUI_STREAM_PATH}`,
+          apiKey: platform.apiKey,
+          authMode: overrides?.authMode,
+          reconnectSchedule: overrides?.reconnectSchedule,
+          pingInterval: overrides?.pingInterval,
+          webSocketFactory: overrides?.webSocketFactory,
+        };
+      }),
+    );
 }

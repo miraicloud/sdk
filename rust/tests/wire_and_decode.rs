@@ -1,10 +1,10 @@
 use std::time::Duration;
 
-use miraicloud_sui_stream::wire::{
+use miraicloud::sui::stream::wire::{
     FLAG_HAS_TXS, FLAG_ZSTD, WIRE_VERSION, decode_checkpoint_frame, decode_consensus_batch_frame,
     decode_frame_prefix,
 };
-use miraicloud_sui_stream::{
+use miraicloud::sui::stream::{
     BlockVersion, Channel, FrameDecoder, ReconnectConfig, StreamConfig, StreamError, StreamEvent,
     compute_block_digest,
 };

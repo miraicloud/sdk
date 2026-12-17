@@ -31,21 +31,37 @@ jobs:
         run: |
           node --input-type=module -e '
             import { zstdCompressSync } from "node:zlib";
-            import { Effect } from "effect";
+            import { Effect, Redacted } from "effect";
             import * as root from "./dist/index.js";
-            import { SuiStream, ZstdDecompressor } from "./dist/sui-stream/index.js";
-            if (root.SuiStream !== SuiStream) throw new Error("root export mismatch");
-            const payload = new TextEncoder().encode("mirai.cloud sui stream zstd smoke");
+            import { MiraiCloudConfig, deriveWsBaseUrl } from "./dist/config.js";
+            import { ZstdDecompressor } from "./dist/zstd.js";
+            import * as sui from "./dist/sui/index.js";
+            import { SuiStream, SuiStreamConfig } from "./dist/sui/stream/index.js";
+            if (root.SuiStream !== SuiStream) throw new Error("root SuiStream export mismatch");
+            if (root.MiraiCloudConfig !== MiraiCloudConfig) throw new Error("root MiraiCloudConfig export mismatch");
+            if (root.ZstdDecompressor !== ZstdDecompressor) throw new Error("root ZstdDecompressor export mismatch");
+            if (sui.SuiStream !== SuiStream || sui.Stream.SuiStreamConfig !== SuiStreamConfig) {
+              throw new Error("sui subpath export mismatch");
+            }
+            if (deriveWsBaseUrl("https://api.mirai.cloud/") !== "wss://api.mirai.cloud") {
+              throw new Error("deriveWsBaseUrl mismatch");
+            }
+            const payload = new TextEncoder().encode("mirai.cloud platform zstd smoke");
             const compressed = new Uint8Array(zstdCompressSync(payload));
             const out = await Effect.runPromise(
-              ZstdDecompressor.use((z) => z.decompress(compressed, "smoke")).pipe(
-                Effect.provide(ZstdDecompressor.layerNative),
+              Effect.gen(function* () {
+                const cfg = yield* MiraiCloudConfig;
+                if (cfg.wsBaseUrl !== "wss://api.mirai.cloud") throw new Error("wsBaseUrl mismatch");
+                const zstd = yield* ZstdDecompressor;
+                return yield* zstd.decompress(compressed, "smoke");
+              }).pipe(
+                Effect.provide(root.MiraiCloud.layer({ apiKey: Redacted.make("mc1_smoke") })),
               ),
             );
-            if (new TextDecoder().decode(out) !== "mirai.cloud sui stream zstd smoke") {
+            if (new TextDecoder().decode(out) !== "mirai.cloud platform zstd smoke") {
               throw new Error("zstd round-trip mismatch");
             }
-            console.log("Node 24 ESM + zstd smoke test passed");
+            console.log("Node 24 ESM + platform layer + zstd smoke test passed");
           '
       - name: Verify npm tarball contents
         run: npm pack --dry-run
@@ -58,5 +74,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      - run: cargo check --workspace --no-default-features
+      - run: cargo test --workspace --no-default-features
+      - run: cargo clippy --workspace --no-default-features --all-targets -- -D warnings
       - run: cargo test --workspace
       - run: cargo clippy --workspace --all-targets -- -D warnings

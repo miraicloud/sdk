@@ -1,6 +1,6 @@
 /**
  * Canonical decoded event, channel, and subscription option types for
- * `@miraicloud/sdk/sui-stream`.
+ * `@miraicloud/sdk/sui/stream`.
  */
 
 import type { GrpcTypes } from "@mysten/sui/grpc";

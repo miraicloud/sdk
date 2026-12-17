@@ -1,11 +1,12 @@
 {
   "name": "@miraicloud/sdk",
   "version": "0.1.0",
-  "description": "Official Effect v4 TypeScript SDK for mirai.cloud (unified 3-channel Sui live stream: certified checkpoints, executed checkpoints, and Mysticeti consensus blocks).",
+  "description": "Official Effect TypeScript SDK for mirai.cloud",
   "keywords": [
     "miraicloud",
-    "sui",
+    "sdk",
     "effect",
+    "sui",
     "streaming",
     "websocket",
     "zstd",
@@ -30,9 +31,21 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
-    "./sui-stream": {
-      "types": "./dist/sui-stream/index.d.ts",
-      "import": "./dist/sui-stream/index.js"
+    "./config": {
+      "types": "./dist/config.d.ts",
+      "import": "./dist/config.js"
+    },
+    "./zstd": {
+      "types": "./dist/zstd.d.ts",
+      "import": "./dist/zstd.js"
+    },
+    "./sui": {
+      "types": "./dist/sui/index.d.ts",
+      "import": "./dist/sui/index.js"
+    },
+    "./sui/stream": {
+      "types": "./dist/sui/stream/index.d.ts",
+      "import": "./dist/sui/stream/index.js"
     }
   },
   "files": [
@@ -53,6 +66,11 @@
   "peerDependencies": {
     "@mysten/sui": "^2.36.0",
     "effect": "^4.2.0"
+  },
+  "peerDependenciesMeta": {
+    "@mysten/sui": {
+      "optional": true
+    }
   },
   "devDependencies": {
     "@mysten/sui": "2.36.0",

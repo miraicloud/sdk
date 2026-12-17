@@ -1,9 +1,8 @@
 use std::env;
 use std::str::FromStr;
 
-use miraicloud_sui_stream::{
-    Channel, DEFAULT_ENDPOINT, StreamConfig, StreamEvent, SuiStreamClient,
-};
+use miraicloud::MiraiCloud;
+use miraicloud::sui::stream::{Channel, StreamEvent};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -16,8 +15,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let api_key = env::var("MIRAICLOUD_API_KEY")
         .map_err(|_| "set MIRAICLOUD_API_KEY (e.g. mc1_...) before running this example")?;
-    let endpoint =
-        env::var("MIRAICLOUD_STREAM_ENDPOINT").unwrap_or_else(|_| DEFAULT_ENDPOINT.to_owned());
+
+    let mut client = MiraiCloud::new(api_key);
+    if let Ok(base_url) = env::var("MIRAICLOUD_BASE_URL")
+        && !base_url.trim().is_empty()
+    {
+        client = client.with_base_url(base_url);
+    }
+    if let Ok(ws_base_url) = env::var("MIRAICLOUD_WS_BASE_URL")
+        && !ws_base_url.trim().is_empty()
+    {
+        client = client.with_ws_base_url(ws_base_url);
+    }
 
     let channels: Vec<Channel> = match env::var("MIRAICLOUD_CHANNELS") {
         Ok(raw) if !raw.trim().is_empty() => raw
@@ -40,13 +49,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => Vec::new(),
     };
 
-    let config = StreamConfig::new(api_key)
-        .endpoint(endpoint)
-        .channels(channels)
+    let mut builder = client
+        .sui()
+        .stream(channels)
         .non_empty(non_empty)
         .authors(authors);
 
-    let (mut stream, handle) = SuiStreamClient::connect(config).await?;
+    if let Ok(endpoint) = env::var("MIRAICLOUD_STREAM_ENDPOINT")
+        && !endpoint.trim().is_empty()
+    {
+        builder = builder.endpoint(endpoint);
+    }
+
+    let (mut stream, handle) = builder.connect().await?;
     println!("connected; press Ctrl-C to stop");
 
     let ctrl_c = tokio::signal::ctrl_c();

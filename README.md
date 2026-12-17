@@ -1,24 +1,19 @@
-# MiraiCloud SDKs
+# mirai.cloud SDK
 
-Official **Rust** (`miraicloud-sui-stream`) and **Effect v4 TypeScript** (`@miraicloud/sdk`) SDKs for [mirai.cloud](https://mirai.cloud).
+Official **TypeScript** (`@miraicloud/sdk`, canonical Effect 4.2) and **Rust** (`miraicloud`) platform SDKs for [mirai.cloud](https://mirai.cloud).
 
-Full streaming protocol documentation: [mirai.cloud/chains/sui/stream](https://mirai.cloud/chains/sui/stream).
+Structured around a shared platform core (redacted API key auth, base URL / WebSocket URL resolution, and shared `zstd` decompression) with modular per-chain and per-service namespaces so upcoming chains and products slot cleanly alongside Sui.
 
-## Unified Sui Live Stream
-
-Both SDKs connect to `wss://api.mirai.cloud/v1/sui/mainnet/stream` and multiplex all 3 mandatory-`zstd` little-endian binary channels over a single WebSocket with fully typed decoded structs, automatic reconnect, and live filter updates:
-
-| Channel | Payload Type |
-|---|---|
-| `certified_checkpoints` | Protobuf `SubscribeCheckpointsResponse` (`@mysten/sui` / `sui-rpc`) |
-| `executed_checkpoints` | Protobuf `SubscribeCheckpointsResponse` (`@mysten/sui` / `sui-rpc`) |
-| `consensus_blocks` | BCS-decoded Mysticeti `SignedBlock` (`V1`, `V2`, `V3`) |
+| Module | TypeScript | Rust (`miraicloud` feature) | Docs |
+|---|---|---|---|
+| Platform core | `@miraicloud/sdk`, `@miraicloud/sdk/config`, `@miraicloud/sdk/zstd` | `miraicloud` (core, `--no-default-features`) | [mirai.cloud](https://mirai.cloud) |
+| Sui Unified Live Stream | `@miraicloud/sdk/sui/stream` (`@miraicloud/sdk/sui`) | `miraicloud::sui::stream` (`sui-stream`, default; `sui`) | [mirai.cloud/chains/sui/stream](https://mirai.cloud/chains/sui/stream) |
 
 ---
 
 ## TypeScript (`@miraicloud/sdk`)
 
-Built on **Effect v4 (`effect@^4.2.0`)** and **`@mysten/sui@^2.36.0`**. Zero external zstd dependency on Bun and Node.js `>=22.15` (with pluggable `ZstdDecompressor.layerCustom` for browsers and Cloudflare Workers).
+Built on **Effect v4 (`effect@^4.2.0`)**. Zero external `zstd` dependency on Bun (`Bun.zstdDecompressSync`) and Node.js `>=22.15` (`node:zlib`), with pluggable `ZstdDecompressor.layerCustom(fn)` for browsers and Cloudflare Workers. `@mysten/sui` is an optional peer dependency needed only when using Sui modules.
 
 ### Install
 
@@ -28,47 +23,50 @@ bun add @miraicloud/sdk effect @mysten/sui
 npm install @miraicloud/sdk effect @mysten/sui
 ```
 
-### Usage
-
-Both `@miraicloud/sdk` and `@miraicloud/sdk/sui-stream` export the full typed Sui stream client:
+### Usage (Unified Platform Layer + Sui Stream)
 
 ```ts
 import { Console, Effect, Redacted, Stream } from "effect";
-import { SuiStream } from "@miraicloud/sdk/sui-stream";
+import { MiraiCloud } from "@miraicloud/sdk";
+import { SuiStream } from "@miraicloud/sdk/sui/stream";
 
 const program = Effect.gen(function* () {
   const sui = yield* SuiStream;
 
   yield* sui
     .stream({
-      channels: ["certified_checkpoints", "executed_checkpoints", "consensus_blocks"],
+      channels: ["consensus_blocks", "executed_checkpoints", "certified_checkpoints"],
       nonEmpty: true,
     })
     .pipe(
       Stream.runForEach((event) => {
         switch (event._tag) {
-          case "CertifiedCheckpoint":
-          case "ExecutedCheckpoint":
-            return Console.log(event._tag, event.seq, event.checkpoint?.digest);
-          case "ConsensusBatch":
+          case "ConsensusBatch": {
+            const first = event.blocks[0];
             return Console.log(
-              "ConsensusBatch",
+              "consensus",
               event.batchSeq,
-              event.blocks.length,
-              event.blocks[0]?.block.transactions.length ?? 0,
+              first?.block.version,
+              first?.round,
+              first?.block.transactions.length,
             );
+          }
+          case "ExecutedCheckpoint":
+            return Console.log("executed", event.seq, event.checkpoint?.digest);
+          case "CertifiedCheckpoint":
+            return Console.log("certified", event.seq, event.checkpoint?.digest);
           case "Subscribed":
-            return Console.log("Subscribed:", event.channels);
-          case "Pong":
-            return Console.log("Pong:", event.ts);
+            return Console.log("subscribed", event.channels);
           case "ServerError":
-            return Console.warn("ServerError:", event.code, event.message);
+            return Console.warn("server error", event.code, event.message);
+          case "Pong":
+            return Effect.void;
         }
       }),
     );
 }).pipe(
   Effect.provide(
-    SuiStream.layerLive({
+    MiraiCloud.layer({
       apiKey: Redacted.make(process.env.MIRAICLOUD_API_KEY!),
     }),
   ),
@@ -77,13 +75,19 @@ const program = Effect.gen(function* () {
 await Effect.runPromise(program);
 ```
 
-For scoped live control sessions (`session.subscribe`, `session.unsubscribe`, `session.ping`) that clean up automatically when the `Scope` closes, use `sui.connect(...)`. For browsers or Cloudflare Workers, compose `SuiStream.layer` with `ZstdDecompressor.layerCustom(fn)`.
+### Subpath Exports
+
+- `@miraicloud/sdk` — `MiraiCloud`, `MiraiCloudConfig`, `DEFAULT_BASE_URL`, `DEFAULT_WS_BASE_URL`, `deriveWsBaseUrl`, `ZstdDecompressor`, `ZstdError`, `Sui` namespace, and `SuiStream` convenience re-export.
+- `@miraicloud/sdk/config` — `MiraiCloudConfig`, `DEFAULT_BASE_URL`, `DEFAULT_WS_BASE_URL`, `deriveWsBaseUrl` (no chain peer deps).
+- `@miraicloud/sdk/zstd` — Shared `ZstdDecompressor` (`layerNative`, `layerCustom`) and `ZstdError` (no chain peer deps).
+- `@miraicloud/sdk/sui` — Sui namespace (`Stream`, `SuiStream`, `SuiStreamConfig`, types, and tagged errors).
+- `@miraicloud/sdk/sui/stream` — `SuiStream` (`layer`, `layerFromPlatform`, `layerLive`), `SuiStreamConfig` (`layer`, `fromPlatform`), typed channel streams (`consensusBlocks`, `executedCheckpoints`, `certifiedCheckpoints`), scoped live control (`connect`), wire/BCS decoders, and tagged errors.
 
 ---
 
-## Rust (`miraicloud-sui-stream`)
+## Rust (`miraicloud`)
 
-Typed async Rust SDK using `tokio-tungstenite` + `rustls` (zero OpenSSL dependency), reused `zstd_safe::DCtx` decompression, `sui-rpc` protobuf decoding, and full BCS Mysticeti `SignedBlock` (`V1`/`V2`/`V3`) decoding.
+Unified async Rust platform crate with redacted `ApiKey`, modular Cargo features (`default = ["sui-stream"]`, `sui = ["sui-stream"]`), `rustls` TLS (zero OpenSSL dependency), reused `zstd_safe::DCtx` decompression, `sui-rpc` protobuf checkpoint decoding, and full BCS Mysticeti `SignedBlock` (`V1`/`V2`/`V3`) decoding.
 
 ### Install
 
@@ -91,57 +95,64 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-miraicloud-sui-stream = { git = "https://github.com/miraicloud/sdk" }
+miraicloud = { git = "https://github.com/miraicloud/sdk" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-### Usage
+To compile only the shared platform core without chain modules:
+
+```toml
+miraicloud = { git = "https://github.com/miraicloud/sdk", default-features = false }
+```
+
+### Usage (Unified `MiraiCloud` Client + Sui Stream)
 
 ```rust
-use miraicloud_sui_stream::{Channel, StreamConfig, StreamEvent, SuiStreamClient};
+use miraicloud::MiraiCloud;
+use miraicloud::sui::stream::{Channel, StreamEvent};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let api_key = std::env::var("MIRAICLOUD_API_KEY")?;
+    let client = MiraiCloud::new(std::env::var("MIRAICLOUD_API_KEY")?);
 
-    let config = StreamConfig::new(api_key)
-        .channels([
-            Channel::CertifiedCheckpoints,
-            Channel::ExecutedCheckpoints,
+    let (mut stream, handle) = client
+        .sui()
+        .stream([
             Channel::ConsensusBlocks,
+            Channel::ExecutedCheckpoints,
+            Channel::CertifiedCheckpoints,
         ])
-        .non_empty(true);
-
-    let (mut stream, handle) = SuiStreamClient::connect(config).await?;
+        .non_empty(true)
+        .connect()
+        .await?;
 
     while let Some(event) = stream.next().await {
         match event? {
-            StreamEvent::Subscribed { channels, compression } => {
-                println!("subscribed: {channels:?} ({compression})");
-            }
-            StreamEvent::CertifiedCheckpoint(cp) => {
-                let tx_count = cp.checkpoint().map(|c| c.transactions.len()).unwrap_or(0);
-                println!("certified checkpoint #{} ({tx_count} txs)", cp.seq);
-            }
-            StreamEvent::ExecutedCheckpoint(cp) => {
-                println!("executed checkpoint #{} ({} -> {} B)", cp.seq, cp.compressed_len, cp.raw_len);
-            }
             StreamEvent::ConsensusBatch(batch) => {
-                for entry in &batch.blocks {
+                for blk in &batch.blocks {
                     println!(
                         "consensus {:?} epoch={} round={} author={} txs={}",
-                        entry.block.version,
-                        entry.epoch,
-                        entry.round,
-                        entry.author,
-                        entry.block.transactions.len(),
+                        blk.block.version,
+                        blk.epoch,
+                        blk.round,
+                        blk.author,
+                        blk.block.transactions.len(),
                     );
                 }
             }
-            StreamEvent::Pong { ts } => println!("pong ts={ts:?}"),
+            StreamEvent::ExecutedCheckpoint(cp) => {
+                let txs = cp.checkpoint().map(|c| c.transactions.len()).unwrap_or(0);
+                println!("executed checkpoint #{} ({txs} txs)", cp.seq);
+            }
+            StreamEvent::CertifiedCheckpoint(cp) => {
+                let txs = cp.checkpoint().map(|c| c.transactions.len()).unwrap_or(0);
+                println!("certified checkpoint #{} ({txs} txs)", cp.seq);
+            }
+            StreamEvent::Subscribed { channels, .. } => println!("subscribed: {channels:?}"),
             StreamEvent::ServerError { code, message } => {
                 eprintln!("server error [{code}]: {message}");
             }
+            StreamEvent::Pong { .. } => {}
         }
     }
 
@@ -150,13 +161,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Run the included CLI example:
+Run the included Sui stream CLI example:
 
 ```sh
-MIRAICLOUD_API_KEY="mc1_..." cargo run -p miraicloud-sui-stream --example watch
+MIRAICLOUD_API_KEY="mc1_..." cargo run -p miraicloud --example sui_stream
 ```
 
-See [rust/miraicloud-sui-stream/README.md](rust/miraicloud-sui-stream/README.md) for all configuration options and environment variables.
+Supported example env vars: `MIRAICLOUD_API_KEY` (required), `MIRAICLOUD_BASE_URL`, `MIRAICLOUD_WS_BASE_URL`, `MIRAICLOUD_STREAM_ENDPOINT`, `MIRAICLOUD_CHANNELS` (CSV), `MIRAICLOUD_NON_EMPTY` (`1`/`true`), `MIRAICLOUD_AUTHORS` (CSV).
+
+---
+
+## Unified Sui Live Stream Channels
+
+Both SDKs connect to `{wsBaseUrl}/v1/sui/mainnet/stream` (default `wss://api.mirai.cloud/v1/sui/mainnet/stream`) and multiplex all 3 mandatory-`zstd` little-endian binary channels over a single WebSocket with automatic reconnect and live filter updates:
+
+| Channel | Payload Type |
+|---|---|
+| `certified_checkpoints` | Protobuf `SubscribeCheckpointsResponse` (`@mysten/sui` / `sui-rpc`) |
+| `executed_checkpoints` | Protobuf `SubscribeCheckpointsResponse` (`@mysten/sui` / `sui-rpc`) |
+| `consensus_blocks` | BCS-decoded Mysticeti `SignedBlock` (`V1`, `V2`, `V3`) |
+
+---
 
 ## Development
 
@@ -165,9 +190,11 @@ See [rust/miraicloud-sui-stream/README.md](rust/miraicloud-sui-stream/README.md)
 bun install
 bun run check
 
-# Rust
+# Rust (default features & core-only)
 cargo test --workspace
+cargo test --workspace --no-default-features
 cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --no-default-features --all-targets -- -D warnings
 ```
 
 ## License

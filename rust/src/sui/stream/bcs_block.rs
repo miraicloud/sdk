@@ -21,7 +21,7 @@ use blake2::digest::consts::U32;
 use blake2::{Blake2b, Digest};
 use bytes::Bytes;
 
-use crate::error::StreamError;
+use super::error::StreamError;
 
 /// Exact BCS byte width of a [`BlockRef`]: `round (4) + author (4) + digest (32)`.
 pub const BCS_BLOCK_REF_BYTES: usize = 40;

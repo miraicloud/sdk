@@ -1,7 +1,7 @@
 use sui_rpc::proto::sui::rpc::v2::{Checkpoint, SubscribeCheckpointsResponse};
 
-use crate::bcs_block::SignedBlock;
-use crate::config::Channel;
+use super::bcs_block::SignedBlock;
+use super::config::Channel;
 
 /// Decoded checkpoint frame delivered on `"certified_checkpoints"` or `"executed_checkpoints"`.
 #[derive(Debug, Clone, PartialEq)]
@@ -66,7 +66,7 @@ pub struct ConsensusBatchEvent {
     pub blocks: Vec<ConsensusBlockEvent>,
 }
 
-/// Typed event yielded by [`crate::SuiStream`].
+/// Typed event yielded by [`super::SuiStream`].
 #[derive(Debug, Clone, PartialEq)]
 #[allow(clippy::large_enum_variant)]
 pub enum StreamEvent {

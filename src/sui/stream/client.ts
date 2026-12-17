@@ -24,6 +24,8 @@ import {
   type Scope,
   Stream,
 } from "effect";
+import type { MiraiCloudConfig } from "../../config.js";
+import { ZstdDecompressor, type ZstdDecompressorShape } from "../../zstd.js";
 import {
   buildStreamUrl,
   defaultReconnectSchedule,
@@ -31,6 +33,7 @@ import {
   shouldUseQueryApiKey,
   SuiStreamConfig,
   type SuiStreamConfigInput,
+  type SuiStreamConfigOverrides,
   type SuiStreamConfigShape,
   type WebSocketEventLike,
   type WebSocketLike,
@@ -53,7 +56,6 @@ import type {
   SuiStreamEvent,
 } from "./types.js";
 import { decodeBinaryFrame, decodeTextFrame } from "./wire.js";
-import { ZstdDecompressor, type ZstdDecompressorShape } from "./zstd.js";
 
 const WS_CONNECTING = 0;
 const WS_OPEN = 1;
@@ -460,7 +462,7 @@ const makeSuiStream = (config: SuiStreamConfigShape, zstd: ZstdDecompressorShape
 
 /** Effect v4 service for MiraiCloud's unified 3-channel Sui Mainnet live stream. */
 export class SuiStream extends Context.Service<SuiStream, SuiStreamShape>()(
-  "@miraicloud/sdk/sui-stream/SuiStream",
+  "@miraicloud/sdk/sui/stream/SuiStream",
 ) {
   /** Composable layer requiring `SuiStreamConfig` and `ZstdDecompressor`. */
   static readonly layer: Layer.Layer<SuiStream, never, SuiStreamConfig | ZstdDecompressor> =
@@ -473,7 +475,16 @@ export class SuiStream extends Context.Service<SuiStream, SuiStreamShape>()(
       }),
     );
 
-  /** Batteries-included layer with `SuiStreamConfig` and `ZstdDecompressor.layerNative`. */
+  /**
+   * Platform-composed layer deriving `SuiStreamConfig` from shared `MiraiCloudConfig`
+   * and using the shared `ZstdDecompressor` service.
+   */
+  static readonly layerFromPlatform = (
+    overrides?: SuiStreamConfigOverrides,
+  ): Layer.Layer<SuiStream, never, MiraiCloudConfig | ZstdDecompressor> =>
+    SuiStream.layer.pipe(Layer.provide(SuiStreamConfig.fromPlatform(overrides)));
+
+  /** Standalone batteries-included layer with `SuiStreamConfig` and `ZstdDecompressor.layerNative`. */
   static readonly layerLive = (config: SuiStreamConfigInput): Layer.Layer<SuiStream> =>
     SuiStream.layer.pipe(
       Layer.provide(SuiStreamConfig.layer(config)),
@@ -483,5 +494,6 @@ export class SuiStream extends Context.Service<SuiStream, SuiStreamShape>()(
 
 // Re-export helpers for direct functional usage alongside `SuiStream.layer` / `SuiStream.layerLive`.
 export const layer = SuiStream.layer;
+export const layerFromPlatform = SuiStream.layerFromPlatform;
 export const layerLive = SuiStream.layerLive;
 export type { WebSocketEventLike, WebSocketLike };

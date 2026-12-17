@@ -1,8 +1,6 @@
 /**
- * Effect v4 `ZstdDecompressor` service for MiraiCloud unified Sui streams.
- *
- * Every binary payload on `wss://api.mirai.cloud/v1/sui/mainnet/stream` is a
- * mandatory standalone RFC 8878 zstd frame (`28 B5 2F FD`).
+ * Shared Effect v4 `ZstdDecompressor` service for all compressed MiraiCloud
+ * streams (Sui, Hyperliquid, and future products).
  *
  * - `ZstdDecompressor.layerNative`: auto-detects `Bun.zstdDecompressSync` OR
  *   Node.js `node:zlib` `zstdDecompressSync` (Node 22.15+ / 24+) with zero
@@ -11,16 +9,22 @@
  *   (e.g. WASM zstd for browsers or Cloudflare Workers).
  */
 
-import { Context, Effect, Layer } from "effect";
-import { SuiStreamDecompressionError } from "./errors.js";
+import { Context, Data, Effect, Layer } from "effect";
+
+/** Typed decompression failure emitted by `ZstdDecompressor`. */
+export class ZstdError extends Data.TaggedError("ZstdError")<{
+  readonly message: string;
+  readonly context?: string | undefined;
+  readonly cause?: unknown;
+}> {}
 
 export type ZstdDecompressFn = (compressed: Uint8Array) => Uint8Array | Promise<Uint8Array>;
 
 export interface ZstdDecompressorShape {
   readonly decompress: (
     compressed: Uint8Array,
-    channel?: string,
-  ) => Effect.Effect<Uint8Array, SuiStreamDecompressionError>;
+    context?: string,
+  ) => Effect.Effect<Uint8Array, ZstdError>;
 }
 
 const toUint8Array = (value: unknown): Uint8Array => {
@@ -30,12 +34,12 @@ const toUint8Array = (value: unknown): Uint8Array => {
   throw new TypeError(`zstd decompressor returned unsupported type: ${typeof value}`);
 };
 
-const wrapError = (cause: unknown, channel?: string): SuiStreamDecompressionError =>
-  cause instanceof SuiStreamDecompressionError
+const wrapError = (cause: unknown, context?: string): ZstdError =>
+  cause instanceof ZstdError
     ? cause
-    : new SuiStreamDecompressionError({
+    : new ZstdError({
         message: `zstd decompression failed: ${cause instanceof Error ? cause.message : String(cause)}`,
-        channel,
+        context,
         cause,
       });
 
@@ -74,12 +78,12 @@ const makeNativeDecompressor = (): ZstdDecompressorShape => {
   let syncFn: SyncZstdFn | undefined = detectBunZstd();
 
   return {
-    decompress: (compressed, channel) => {
+    decompress: (compressed, context) => {
       if (syncFn !== undefined) {
         const fn = syncFn;
         return Effect.try({
           try: () => fn(compressed),
-          catch: (cause) => wrapError(cause, channel),
+          catch: (cause) => wrapError(cause, context),
         });
       }
       return Effect.tryPromise({
@@ -93,23 +97,23 @@ const makeNativeDecompressor = (): ZstdDecompressorShape => {
           syncFn = resolved;
           return resolved(compressed);
         },
-        catch: (cause) => wrapError(cause, channel),
+        catch: (cause) => wrapError(cause, context),
       });
     },
   };
 };
 
 const makeCustomDecompressor = (fn: ZstdDecompressFn): ZstdDecompressorShape => ({
-  decompress: (compressed, channel) =>
+  decompress: (compressed, context) =>
     Effect.tryPromise({
       try: async () => toUint8Array(await fn(compressed)),
-      catch: (cause) => wrapError(cause, channel),
+      catch: (cause) => wrapError(cause, context),
     }),
 });
 
 /** Effect v4 service tag for standalone zstd frame decompression. */
 export class ZstdDecompressor extends Context.Service<ZstdDecompressor, ZstdDecompressorShape>()(
-  "@miraicloud/sdk/sui-stream/ZstdDecompressor",
+  "@miraicloud/sdk/ZstdDecompressor",
 ) {
   /**
    * Native zero-dependency zstd layer: auto-detects `Bun.zstdDecompressSync` or

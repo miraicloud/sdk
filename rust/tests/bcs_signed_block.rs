@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use miraicloud_sui_stream::{
+use miraicloud::sui::stream::{
     BlockRef, BlockTransactionVotes, BlockVersion, CommitVote, ConsensusTransactionKind,
     MisbehaviorProof, MisbehaviorReport, SignedBlock, StreamError, compute_block_digest,
 };

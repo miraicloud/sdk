@@ -1,7 +1,7 @@
 use std::pin::Pin;
 use std::sync::Once;
 use std::task::{Context, Poll};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_core::Stream;
 use futures_util::{SinkExt, StreamExt};
@@ -17,10 +17,10 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
 use tracing::{debug, warn};
 
-use crate::config::{Channel, StreamConfig, dedup_authors, dedup_channels};
-use crate::error::StreamError;
-use crate::event::StreamEvent;
-use crate::wire::FrameDecoder;
+use super::config::{Channel, ReconnectConfig, StreamConfig, dedup_authors, dedup_channels};
+use super::error::StreamError;
+use super::event::StreamEvent;
+use super::wire::FrameDecoder;
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -151,6 +151,86 @@ impl ControlCommand {
             ControlCommand::Ping { ts } => Some(json!({ "op": "ping", "id": ts }).to_string()),
             ControlCommand::Close => None,
         }
+    }
+}
+
+/// Chainable builder returned by [`crate::sui::SuiClient::stream`], pre-populated
+/// with the platform client's API key and derived stream endpoint.
+#[derive(Debug, Clone)]
+pub struct SuiStreamBuilder {
+    config: StreamConfig,
+}
+
+impl SuiStreamBuilder {
+    /// Wrap an existing [`StreamConfig`].
+    pub fn from_config(config: StreamConfig) -> Self {
+        Self { config }
+    }
+
+    /// Override the WebSocket endpoint URL.
+    pub fn endpoint(mut self, endpoint: impl Into<String>) -> Self {
+        self.config = self.config.endpoint(endpoint);
+        self
+    }
+
+    /// Replace the initial subscribed channels (deduplicated, preserving order).
+    pub fn channels(mut self, channels: impl IntoIterator<Item = Channel>) -> Self {
+        self.config = self.config.channels(channels);
+        self
+    }
+
+    /// Add a single channel to the initial subscription set.
+    pub fn channel(mut self, channel: Channel) -> Self {
+        self.config = self.config.channel(channel);
+        self
+    }
+
+    /// Filter `consensus_blocks` to non-empty blocks (`tx_count > 0`).
+    pub fn non_empty(mut self, non_empty: bool) -> Self {
+        self.config = self.config.non_empty(non_empty);
+        self
+    }
+
+    /// Filter `consensus_blocks` to blocks produced by the given validator authority indices.
+    pub fn authors(mut self, authors: impl IntoIterator<Item = u16>) -> Self {
+        self.config = self.config.authors(authors);
+        self
+    }
+
+    /// Configure automatic reconnection behavior.
+    pub fn reconnect(mut self, reconnect: ReconnectConfig) -> Self {
+        self.config = self.config.reconnect(reconnect);
+        self
+    }
+
+    /// Configure periodic keepalive ping interval (`None` disables automatic pings).
+    pub fn ping_interval(mut self, interval: Option<Duration>) -> Self {
+        self.config = self.config.ping_interval(interval);
+        self
+    }
+
+    /// Set the maximum allowed decompressed payload size in bytes.
+    pub fn max_decompressed_bytes(mut self, max_bytes: usize) -> Self {
+        self.config = self.config.max_decompressed_bytes(max_bytes);
+        self
+    }
+
+    /// Inspect the underlying [`StreamConfig`].
+    #[inline]
+    pub fn config(&self) -> &StreamConfig {
+        &self.config
+    }
+
+    /// Consume the builder and return the underlying [`StreamConfig`].
+    #[inline]
+    pub fn into_config(self) -> StreamConfig {
+        self.config
+    }
+
+    /// Connect to the MiraiCloud unified Sui stream and return the async
+    /// [`SuiStream`] paired with a cloneable [`StreamHandle`].
+    pub async fn connect(self) -> Result<(SuiStream, StreamHandle), StreamError> {
+        SuiStreamClient::connect(self.config).await
     }
 }
 
