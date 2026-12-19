@@ -144,7 +144,8 @@ const parseSignedBlock = (rawBcs: Uint8Array): Decoded<SignedBlock> =>
         const round = yield* u32();
         const author = yield* u32();
         const digest = yield* fixed(32, "BlockDigest");
-        return { round, author, digest, digestHex: bytesToHex(digest) };
+        let hex: string | undefined;
+        return { round, author, digest, get digestHex(): string { return hex ??= bytesToHex(digest); } };
       });
 
     const transaction = (): Decoded<ConsensusTransaction> =>
@@ -162,7 +163,8 @@ const parseSignedBlock = (rawBcs: Uint8Array): Decoded<SignedBlock> =>
       Result.gen(function* () {
         const index = yield* u32();
         const digest = yield* fixed(32, "CommitDigest");
-        return { index, digest, digestHex: bytesToHex(digest) };
+        let hex: string | undefined;
+        return { index, digest, get digestHex(): string { return hex ??= bytesToHex(digest); } };
       });
 
     const report = (): Decoded<MisbehaviorReport> =>

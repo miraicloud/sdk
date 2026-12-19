@@ -7,7 +7,6 @@ use futures_core::Stream;
 use futures_util::{SinkExt, StreamExt};
 use http::StatusCode;
 use http::header::{AUTHORIZATION, HeaderValue};
-use serde_json::{Map, Value, json};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, MissedTickBehavior};
@@ -111,56 +110,39 @@ enum ControlCommand {
     Close,
 }
 
+fn ping_frame(ts: u64) -> Vec<u8> {
+    let mut frame = vec![0x82, 1];
+    frame.extend_from_slice(&(ts as f64).to_le_bytes());
+    frame
+}
+
 impl ControlCommand {
-    fn to_json_text(&self) -> Option<String> {
+    fn encode(&self) -> Option<Vec<u8>> {
+        let mask = |channels: &[Channel]| channels.iter().fold(0u8, |m, &ch| m | (1 << ch as u8));
         match self {
-            ControlCommand::Subscribe {
+            Self::Subscribe {
                 channels,
                 non_empty,
                 authors,
                 has_events,
             } => {
-                let mut obj = Map::new();
-                obj.insert("op".into(), Value::String("subscribe".into()));
-                obj.insert(
-                    "channels".into(),
-                    Value::Array(
-                        channels
-                            .iter()
-                            .map(|c| Value::String(c.as_str().into()))
-                            .collect(),
-                    ),
-                );
-                if let Some(ne) = non_empty {
-                    obj.insert("non_empty".into(), Value::Bool(*ne));
+                let flags = non_empty.map_or(0, |b| 4 | u8::from(b))
+                    | has_events.map_or(0, |b| 8 | (u8::from(b) << 1))
+                    | (u8::from(authors.is_some()) << 4);
+                let ids = authors.as_deref().unwrap_or_default();
+                let mut out = Vec::with_capacity(5 + 2 * ids.len());
+                out.extend_from_slice(&[0x80, mask(channels), flags]);
+                out.extend_from_slice(&(ids.len() as u16).to_le_bytes());
+                for id in ids {
+                    out.extend_from_slice(&id.to_le_bytes());
                 }
-                if let Some(list) = authors {
-                    if list.is_empty() {
-                        obj.insert("authors".into(), Value::Null);
-                    } else {
-                        obj.insert(
-                            "authors".into(),
-                            Value::Array(list.iter().map(|&a| Value::from(a)).collect()),
-                        );
-                    }
-                }
-                if let Some(he) = has_events {
-                    obj.insert("has_events".into(), Value::Bool(*he));
-                }
-                Some(Value::Object(obj).to_string())
+                Some(out)
             }
-            ControlCommand::Unsubscribe { channels } => match channels {
-                Some(list) => Some(
-                    json!({
-                        "op": "unsubscribe",
-                        "channels": list.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
-                    })
-                    .to_string(),
-                ),
-                None => Some(json!({ "op": "unsubscribe" }).to_string()),
-            },
-            ControlCommand::Ping { ts } => Some(json!({ "op": "ping", "id": ts }).to_string()),
-            ControlCommand::Close => None,
+            Self::Unsubscribe { channels } => {
+                Some(vec![0x81, channels.as_deref().map_or(15, mask)])
+            }
+            Self::Ping { ts } => Some(ping_frame(*ts)),
+            Self::Close => None,
         }
     }
 }
@@ -324,7 +306,7 @@ impl StreamHandle {
     /// (`non_empty`, `authors`) and `executed_transactions` (`has_events`) filters.
     ///
     /// Pass `authors: Some(vec![])` to clear a previously set validator author allowlist
-    /// (serialized on the wire as `"authors": null`), or `None` to leave any filter unchanged.
+    /// or `None` to leave any filter unchanged.
     pub async fn subscribe_with_filters(
         &self,
         channels: impl IntoIterator<Item = Channel>,
@@ -332,11 +314,20 @@ impl StreamHandle {
         authors: Option<Vec<u16>>,
         has_events: Option<bool>,
     ) -> Result<(), StreamError> {
+        let authors = authors.map(dedup_authors);
+        if authors
+            .as_ref()
+            .is_some_and(|ids| 5 + 2 * ids.len() > 16384)
+        {
+            return Err(StreamError::InvalidConfig(
+                "control frame exceeds 16384 bytes".into(),
+            ));
+        }
         self.tx
             .send(ControlCommand::Subscribe {
                 channels: dedup_channels(channels),
                 non_empty,
-                authors: authors.map(dedup_authors),
+                authors,
                 has_events,
             })
             .await
@@ -364,13 +355,18 @@ impl StreamHandle {
             .map_err(|_| StreamError::Closed)
     }
 
-    /// Send a JSON `{"op":"ping","id":<unix_ms>}` keepalive message.
+    /// Send a binary ping keepalive message.
     pub async fn ping(&self) -> Result<(), StreamError> {
         self.ping_with_ts(now_unix_ms()).await
     }
 
-    /// Send a JSON `{"op":"ping","id":ts}` message with an explicit caller-supplied timestamp/ID.
+    /// Send a binary ping message with a caller-supplied timestamp/ID in the JavaScript safe integer range.
     pub async fn ping_with_ts(&self, ts: u64) -> Result<(), StreamError> {
+        if ts > (1 << 53) - 1 {
+            return Err(StreamError::InvalidConfig(
+                "ping id exceeds the safe integer range".into(),
+            ));
+        }
         self.tx
             .send(ControlCommand::Ping { ts })
             .await
@@ -589,7 +585,7 @@ async fn run_session(
                         *handle_alive = false;
                     }
                     Some(cmd) => {
-                        let wire_text = cmd.to_json_text();
+                        let wire_bytes = cmd.encode();
                         match cmd {
                             ControlCommand::Subscribe { channels, non_empty, authors, has_events } => {
                                 state.apply_subscribe(channels, non_empty, authors, has_events);
@@ -599,8 +595,8 @@ async fn run_session(
                             }
                             ControlCommand::Ping { .. } | ControlCommand::Close => {}
                         }
-                        if let Some(text) = wire_text
-                            && let Err(err) = ws.send(Message::Text(text.into())).await
+                        if let Some(frame) = wire_bytes
+                            && let Err(err) = ws.send(Message::Binary(frame.into())).await
                         {
                             return SessionExit::Disconnected(Some(StreamError::from(err)));
                         }
@@ -608,8 +604,8 @@ async fn run_session(
                 }
             }
             _ = next_ping_tick(&mut ping_interval) => {
-                let payload = json!({ "op": "ping", "id": now_unix_ms() }).to_string();
-                if let Err(err) = ws.send(Message::Text(payload.into())).await {
+                let payload = ping_frame(now_unix_ms());
+                if let Err(err) = ws.send(Message::Binary(payload.into())).await {
                     return SessionExit::Disconnected(Some(StreamError::from(err)));
                 }
             }
@@ -652,20 +648,14 @@ async fn handle_ws_message(
                 None
             }
         },
-        Some(Ok(Message::Text(text))) => match FrameDecoder::decode_text_frame(&text) {
-            Ok(event) => {
-                if event_tx.send(Ok(event)).await.is_err() {
-                    return Some(SessionExit::ReceiverDropped);
-                }
-                None
-            }
-            Err(err) => {
-                if event_tx.send(Err(err)).await.is_err() {
-                    return Some(SessionExit::ReceiverDropped);
-                }
-                None
-            }
-        },
+        Some(Ok(Message::Text(_))) => {
+            let err = StreamError::Protocol("expected a binary WebSocket frame".into());
+            event_tx
+                .send(Err(err))
+                .await
+                .err()
+                .map(|_| SessionExit::ReceiverDropped)
+        }
         Some(Ok(Message::Ping(payload))) => {
             if let Err(err) = ws.send(Message::Pong(payload)).await {
                 return Some(SessionExit::Disconnected(Some(StreamError::from(err))));

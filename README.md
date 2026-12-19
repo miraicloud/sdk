@@ -213,6 +213,8 @@ Supported example env vars: `MIRAICLOUD_API_KEY` (required), `MIRAICLOUD_BASE_UR
 
 ## Unified Sui Live Stream Channels
 
+Stream controls and data use binary WebSocket frames. See the [control layout](https://docs.mirai.cloud/sui/wire-protocol/#control). Raw TypeScript clients can use `encodeControlFrame`, `decodeControlFrame` and `parseBinaryFrame` to inspect data headers before decompression. Both SDKs decode Move event contents and object BCS as bytes. Rendered JSON and Display are omitted.
+
 Both SDKs connect to `{wsBaseUrl}/v1/sui/mainnet/stream` (default `wss://api.mirai.cloud/v1/sui/mainnet/stream`) and multiplex all 4 mandatory-`zstd` little-endian binary channels over a single WebSocket with automatic reconnect and live filter updates:
 
 | Channel | Payload Type |

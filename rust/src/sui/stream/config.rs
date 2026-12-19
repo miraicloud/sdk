@@ -19,15 +19,16 @@ pub const DEFAULT_PING_INTERVAL: Duration = Duration::from_secs(20);
 /// Channel names multiplexed over MiraiCloud's unified Sui stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[repr(u8)]
 pub enum Channel {
     /// Certified (finalized) Sui checkpoints (`"certified_checkpoints"`).
-    CertifiedCheckpoints,
+    CertifiedCheckpoints = 0,
     /// Fast-path executed Sui checkpoints (`"executed_checkpoints"`).
-    ExecutedCheckpoints,
+    ExecutedCheckpoints = 1,
     /// Raw Mysticeti consensus blocks (`"consensus_blocks"`).
-    ConsensusBlocks,
+    ConsensusBlocks = 2,
     /// Executed Sui transactions (`"executed_transactions"`).
-    ExecutedTransactions,
+    ExecutedTransactions = 3,
 }
 
 impl Channel {
@@ -39,7 +40,7 @@ impl Channel {
         Channel::ExecutedTransactions,
     ];
 
-    /// Exact ASCII wire name used in URL query parameters, JSON control frames, and binary prefixes.
+    /// Exact ASCII wire name used in URL query parameters and binary prefixes.
     #[inline]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -213,7 +214,7 @@ pub struct StreamConfig {
     pub has_events: bool,
     /// Automatic reconnection & re-subscription policy (enabled by default).
     pub reconnect: ReconnectConfig,
-    /// Optional periodic client JSON keepalive ping interval (defaults to 20s).
+    /// Optional periodic client binary keepalive ping interval (defaults to 20s).
     pub ping_interval: Option<Duration>,
     /// Upper bound on a single zstd-decompressed frame payload (defaults to 64 MiB).
     pub max_decompressed_bytes: usize,

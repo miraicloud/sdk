@@ -199,6 +199,6 @@ pub enum StreamEvent {
     ExecutedTxBatch(ExecutedTxBatchEvent),
     /// Server pong response to a client ping.
     Pong { ts: Option<u64> },
-    /// Application-level JSON error frame sent by the server (`{"op":"error",...}`).
+    /// Application-level binary error frame sent by the server (`0x85`).
     ServerError { code: String, message: String },
 }

@@ -1,3 +1,5 @@
+import { decodeClientControl, encodeControlFrame } from "../src/sui/stream/control-frame.js";
+import { ALL_CHANNELS as wireChannels, type Channel as WireChannel } from "../src/sui/stream/types.js";
 /**
  * Comprehensive unit + local Bun WebSocket E2E test suite for `@miraicloud/sdk/sui/stream`.
  */
@@ -29,7 +31,7 @@ import {
   decodeBinaryFrame,
   decodeSignedBlock,
   decodeSignedBlockSync,
-  decodeTextFrame,
+  decodeControlFrame,
   DEFAULT_SUI_STREAM_ENDPOINT,
   defaultReconnectSchedule,
   FLAG_HAS_EVENTS,
@@ -826,54 +828,31 @@ describe("Wire frame decoding (all 4 channels + zstd + protobuf + BCS)", () => {
     }
   });
 
-  test("control schemas validate acknowledgments and tolerate missing or malformed optional metadata", () => {
-    for (const raw of [
-      "[]",
-      "null",
-      "false",
-      "{}",
-      '{"op":"subscribed","channels":["unknown"],"compression":"zstd"}',
-      '{"op":"subscribed","channels":[],"compression":"gzip"}',
-      '{"op":"subscribed","compression":"zstd"}',
-    ]) {
-      const result = Effect.runSync(Effect.result(decodeTextFrame(raw)));
+  test("binary controls pin the wire layout and reject malformed or oversized messages", () => {
+    const msg = { op: "subscribe", channels: wireChannels.slice(1), nonEmpty: false, hasEvents: true, authors: [7] } as const;
+    const bytes = encodeControlFrame(msg);
+    expect([...bytes]).toEqual([0x80, 14, 30, 1, 0, 7, 0]);
+    expect(decodeClientControl(bytes)).toEqual(msg);
+    for (let end = 0; end < bytes.length; end++) expect(() => decodeClientControl(bytes.subarray(0, end))).toThrow();
+    for (const bad of [[0x83,16], [0x83,1,0], [0x84,1], [0x85,1,255], [0x85,9], [0x82], [123,125]]) {
+      const result = Effect.runSync(Effect.result(decodeControlFrame(Uint8Array.from(bad))));
       expect(result._tag === "Failure" && result.failure._tag).toBe("SuiStreamProtocolError");
     }
-    expect(Effect.runSync(decodeTextFrame('{"op":"pong","id":12,"ts":false}'))).toEqual({
-      _tag: "Pong",
-      id: 12,
-      ts: 12,
-    });
-    expect(Effect.runSync(decodeTextFrame('{"op":"pong","id":{},"extra":true}'))).toEqual({ _tag: "Pong" });
-    expect(Effect.runSync(decodeTextFrame('{"op":"error","code":42,"message":null}'))).toEqual({
-      _tag: "ServerError",
-      code: "SERVER_ERROR",
-      message: "unknown server error",
-    });
+    expect(() => encodeControlFrame({ ...msg, authors: [-1] })).toThrow();
+    expect(() => encodeControlFrame({ ...msg, authors: Array(8192).fill(1) })).toThrow();
   });
 
-  test("decodes server JSON control frames (subscribed, pong, error) and rejects invalid JSON/ops", async () => {
-    const sub = await Effect.runPromise(
-      decodeTextFrame(JSON.stringify({ op: "subscribed", channels: ["consensus_blocks"], compression: "zstd" })),
-    );
-    expect(sub).toEqual({ _tag: "Subscribed", channels: ["consensus_blocks"], compression: "zstd" });
-
-    const pongId = await Effect.runPromise(decodeTextFrame(JSON.stringify({ op: "pong", id: 1760000000000 })));
-    expect(pongId).toEqual({ _tag: "Pong", ts: 1760000000000, id: 1760000000000 });
-
-    const pongTs = await Effect.runPromise(decodeTextFrame(JSON.stringify({ op: "pong", ts: 12345 })));
-    expect(pongTs).toEqual({ _tag: "Pong", ts: 12345 });
-
-    const err = await Effect.runPromise(
-      decodeTextFrame(JSON.stringify({ op: "error", code: "INVALID_CHANNEL", message: "bad channel" })),
-    );
-    expect(err).toEqual({ _tag: "ServerError", code: "INVALID_CHANNEL", message: "bad channel" });
-
-    const badJson = await Effect.runPromise(Effect.result(decodeTextFrame("{not-json")));
-    expect(badJson._tag === "Failure" && badJson.failure._tag).toBe("SuiStreamDecodeError");
-
-    const badOp = await Effect.runPromise(Effect.result(decodeTextFrame(JSON.stringify({ op: "mystery" }))));
-    expect(badOp._tag === "Failure" && badOp.failure._tag).toBe("SuiStreamProtocolError");
+  test("decodes subscribed, pong and server errors from binary frames", () => {
+    expect(Effect.runSync(decodeControlFrame(Uint8Array.of(0x83,4)))).toEqual({
+      _tag:"Subscribed", channels:["consensus_blocks"], compression:"zstd"
+    });
+    for (const id of [1760000000000, "こんにちは"]) {
+      const pong = Effect.runSync(decodeControlFrame(encodeControlFrame({op:"pong", id})));
+      expect(pong).toEqual({ _tag:"Pong", id, ...(typeof id === "number" ? {ts:id} : {}) });
+    }
+    expect(Effect.runSync(decodeControlFrame(encodeControlFrame({op:"error",code:"BAD",message:"bad channel"})))).toEqual({
+      _tag:"ServerError", code:"BAD", message:"bad channel"
+    });
   });
 
   test("buildStreamUrl builds exact query parameters and defaults endpoint", () => {
@@ -922,7 +901,7 @@ describe("Wire frame decoding (all 4 channels + zstd + protobuf + BCS)", () => {
 
 class TestSocket implements WebSocketLike {
   binaryType = "arraybuffer";
-  readonly sent: string[] = [];
+  readonly sent: Uint8Array[] = [];
   readonly closes: Array<[number | undefined, string | undefined]> = [];
   readonly listeners = new Map<string, Set<(event: WebSocketEventLike) => void>>();
 
@@ -940,7 +919,8 @@ class TestSocket implements WebSocketLike {
     for (const listener of this.listeners.get(type) ?? []) listener(event);
   }
   send(data: string | Uint8Array | ArrayBuffer) {
-    this.sent.push(String(data));
+    if (typeof data === "string") throw new Error("expected binary");
+    this.sent.push(data instanceof ArrayBuffer ? new Uint8Array(data) : data);
   }
   close(code?: number, reason?: string) {
     this.closes.push([code, reason]);
@@ -1006,21 +986,21 @@ describe("SuiStream E2E against local Bun WebSocket server", () => {
           const url = new URL(ws.data.url);
           const ch = url.searchParams.get("channels")?.split(",").filter(Boolean) ?? [];
           if (ch.length > 0) {
-            ws.send(JSON.stringify({ op: "subscribed", channels: ch, compression: "zstd" }));
+            ws.send(encodeControlFrame({ op: "subscribed", channels: ch as WireChannel[] }));
           }
           ws.sendBinary(certFrame);
         },
         message(ws, raw) {
-          const msg = JSON.parse(String(raw)) as Record<string, unknown>;
+          const msg = decodeClientControl(raw as Uint8Array);
           receivedControls.push(msg);
           if (msg.op === "subscribe") {
-            ws.send(JSON.stringify({ op: "subscribed", channels: msg.channels, compression: "zstd" }));
+            ws.send(encodeControlFrame({ op: "subscribed", channels: msg.channels }));
             ws.sendBinary(execFrame);
             ws.sendBinary(consensusFrame);
           } else if (msg.op === "unsubscribe") {
-            ws.send(JSON.stringify({ op: "subscribed", channels: [], compression: "zstd" }));
+            ws.send(encodeControlFrame({ op: "subscribed", channels: [] }));
           } else if (msg.op === "ping") {
-            ws.send(JSON.stringify({ op: "pong", id: msg.id }));
+            ws.send(encodeControlFrame({ op: "pong", id: msg.id }));
           }
         },
         close() {
@@ -1067,9 +1047,9 @@ describe("SuiStream E2E against local Bun WebSocket server", () => {
       expect(serverClosedCount).toBe(1);
 
       expect(receivedControls).toEqual([
-        { op: "subscribe", channels: ["executed_checkpoints", "consensus_blocks"], non_empty: true, authors: [12] },
+        { op: "subscribe", channels: ["executed_checkpoints", "consensus_blocks"], nonEmpty: true, authors: [12] },
         { op: "ping", id: 4242 },
-        { op: "unsubscribe" },
+        { op: "unsubscribe", channels: wireChannels },
       ]);
 
       expect(collected.map((e) => e._tag)).toEqual([
@@ -1108,7 +1088,7 @@ describe("SuiStream E2E against local Bun WebSocket server", () => {
         open(ws) {
           const params = new URL(ws.data.url).searchParams;
           const channels = (params.get("channels") ?? "").split(",").filter(Boolean);
-          ws.send(JSON.stringify({ op: "subscribed", channels, compression: "zstd" }));
+          ws.send(encodeControlFrame({ op: "subscribed", channels: channels as WireChannel[] }));
           if (channels.includes("certified_checkpoints")) {
             ws.sendBinary(
               encodeCustomerCheckpointFrame(
@@ -1256,17 +1236,17 @@ describe("SuiStream E2E against local Bun WebSocket server", () => {
           const params = new URL(ws.data.url).searchParams;
           const channels = (params.get("channels") ?? "").split(",").filter(Boolean);
           if (channels.length > 0) {
-            ws.send(JSON.stringify({ op: "subscribed", channels, compression: "zstd" }));
+            ws.send(encodeControlFrame({ op: "subscribed", channels: channels as WireChannel[] }));
             if (channels.includes("executed_transactions")) {
               ws.sendBinary(txBatchFrame);
             }
           }
         },
         message(ws, raw) {
-          const msg = JSON.parse(String(raw)) as Record<string, unknown>;
+          const msg = decodeClientControl(raw as Uint8Array);
           seenControls.push(msg);
           if (msg.op === "subscribe") {
-            ws.send(JSON.stringify({ op: "subscribed", channels: msg.channels, compression: "zstd" }));
+            ws.send(encodeControlFrame({ op: "subscribed", channels: msg.channels }));
             ws.sendBinary(txBatchFrame);
           }
         },
@@ -1335,8 +1315,8 @@ describe("SuiStream E2E against local Bun WebSocket server", () => {
         "",
       ]);
       expect(seenControls).toEqual([
-        { op: "subscribe", channels: ["executed_transactions"], has_events: true },
-        { op: "subscribe", channels: ["executed_transactions"], has_events: false },
+        { op: "subscribe", channels: ["executed_transactions"], hasEvents: true },
+        { op: "subscribe", channels: ["executed_transactions"], hasEvents: false },
       ]);
     } finally {
       server.stop(true);
@@ -1356,7 +1336,7 @@ describe("SuiStream E2E against local Bun WebSocket server", () => {
         open(ws) {
           connectionCount++;
           const seq = BigInt(2000 + connectionCount);
-          ws.send(JSON.stringify({ op: "subscribed", channels: ["executed_checkpoints"], compression: "zstd" }));
+          ws.send(encodeControlFrame({ op: "subscribed", channels: ["executed_checkpoints"] }));
           ws.sendBinary(
             encodeCustomerCheckpointFrame(
               "executed_checkpoints",
@@ -1429,7 +1409,7 @@ describe("SuiStream E2E against local Bun WebSocket server", () => {
             ws.close(4401, "Unauthorized");
           } else if (ws.data.path === "/server-err") {
             ws.send(
-              JSON.stringify({
+              encodeControlFrame({
                 op: "error",
                 code: "FORBIDDEN_CHANNEL",
                 message: 'channel "consensus_blocks" is not enabled',
@@ -1516,7 +1496,7 @@ describe("SuiStream E2E against local Bun WebSocket server", () => {
           const session = yield* sui.connect();
 
           // Inject a non-fatal server error frame and verify it emits as ServerErrorEvent by default
-          mockWs.emit("message", { data: JSON.stringify({ op: "error", code: "UNKNOWN_OP", message: "bad op" }) });
+          mockWs.emit("message", { data: encodeControlFrame({ op: "error", code: "UNKNOWN_OP", message: "bad op" }) });
           yield* session.close();
 
           const drained = yield* Stream.runCollect(session.events);
@@ -1610,12 +1590,12 @@ describe("SuiStream E2E against local Bun WebSocket server", () => {
         yield* session.close(4000, "done");
         yield* session.close();
         yield* TestClock.adjust("1 second");
-        expect(ws.sent.map((s) => JSON.parse(s))).toEqual([
+        expect(ws.sent.map(decodeClientControl)).toEqual([
           { op: "ping", id: 9 },
           { op: "ping", id: 10 },
           { op: "ping", id: 20 },
           { op: "ping", id: 30 },
-          { op: "subscribe", channels: [], authors: null, non_empty: false, has_events: false },
+          { op: "subscribe", channels: [], authors: [], nonEmpty: false, hasEvents: false },
           { op: "unsubscribe", channels: ["consensus_blocks"] },
         ]);
       }).pipe(
@@ -1680,7 +1660,7 @@ describe("SuiStream E2E against local Bun WebSocket server", () => {
     );
   });
 
-  test("custom byte views, Blobs and text drain in order before an unexpected close", async () => {
+  test("custom byte views, Blobs and controls drain in order before an unexpected close", async () => {
     const ws = new TestSocket();
     Object.defineProperty(ws, "binaryType", { value: "blob", writable: false });
     const bytes = encodeCustomerCheckpointFrame(
@@ -1697,7 +1677,7 @@ describe("SuiStream E2E against local Bun WebSocket server", () => {
         const session = yield* SuiStream.use((sui) => sui.connect());
         ws.emit("message", { data: new DataView(padded.buffer, 3, bytes.length) });
         ws.emit("message", { data: new Blob([new Uint8Array(bytes)]) });
-        ws.emit("message", { data: '{"op":"pong","id":"ok"}' });
+        ws.emit("message", { data: encodeControlFrame({op:"pong",id:"ok"}) });
         ws.close(4403, "forbidden");
         const tags: string[] = [];
         const result = yield* session.events.pipe(
@@ -1732,10 +1712,10 @@ describe("SuiStream E2E against local Bun WebSocket server", () => {
       websocket: {
         open() {},
         message(ws, raw) {
-          const msg = JSON.parse(String(raw)) as { op?: string; id?: number };
+          const msg = decodeClientControl(raw as Uint8Array);
           if (msg.op === "ping") {
             pingTimes.push(performance.now());
-            ws.send(JSON.stringify({ op: "pong", id: msg.id }));
+            ws.send(encodeControlFrame({ op: "pong", id: msg.id }));
           }
         },
       },

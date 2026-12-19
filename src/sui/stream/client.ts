@@ -37,7 +37,7 @@ import {
   type WebSocketEventLike,
   type WebSocketLike,
 } from "./config.js";
-import { type SuiStreamError, SuiStreamServerError } from "./errors.js";
+import { type SuiStreamError, SuiStreamProtocolError, SuiStreamServerError } from "./errors.js";
 import { executedEventItems } from "./events.js";
 import { openSocket } from "./socket.js";
 import type {
@@ -54,7 +54,7 @@ import type {
   SubscribeOptions,
   SuiStreamEvent,
 } from "./types.js";
-import { decodeBinaryFrame, decodeTextFrame } from "./wire.js";
+import { decodeBinaryFrame } from "./wire.js";
 
 /** Live scoped WebSocket session returned by `SuiStream.connect(...)`. */
 export interface SuiStreamSession {
@@ -121,8 +121,8 @@ const openSession = Effect.fnUntraced(function* (
   const events = frames.pipe(
     Stream.mapEffect(
       Effect.fnUntraced(function* (frame) {
-        if (typeof frame !== "string") return yield* decodeBinaryFrame(frame);
-        const event = yield* decodeTextFrame(frame);
+        if (typeof frame === "string") return yield* new SuiStreamProtocolError({ message: "expected a binary WebSocket frame" });
+        const event = yield* decodeBinaryFrame(frame);
         if (options?.failOnServerError && event._tag === "ServerError") {
           return yield* new SuiStreamServerError({ code: event.code, message: event.message });
         }

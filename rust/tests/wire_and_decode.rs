@@ -652,49 +652,41 @@ fn wire_decoder_enforces_mandatory_zstd_and_bounds() {
 }
 
 #[test]
-fn decode_json_control_frames_and_validate_config() {
-    let sub = FrameDecoder::decode_text_frame(
-        r#"{"op":"subscribed","channels":["certified_checkpoints","consensus_blocks"],"compression":"zstd"}"#,
-    )
-    .unwrap();
+fn decode_binary_control_frames_and_validate_config() {
+    let decode = FrameDecoder::decode_control_frame;
     assert_eq!(
-        sub,
+        decode(&[0x83, 5]).unwrap(),
         StreamEvent::Subscribed {
             channels: vec![Channel::CertifiedCheckpoints, Channel::ConsensusBlocks],
             compression: "zstd".into(),
         }
     );
-
+    let mut pong = vec![0x84, 1];
+    pong.extend_from_slice(&1750000000123_f64.to_le_bytes());
     assert_eq!(
-        FrameDecoder::decode_text_frame(r#"{"op":"pong","id":1750000000123}"#).unwrap(),
+        decode(&pong).unwrap(),
         StreamEvent::Pong {
-            ts: Some(1_750_000_000_123)
+            ts: Some(1750000000123)
         }
     );
+    assert_eq!(decode(&[0x84]).unwrap(), StreamEvent::Pong { ts: None });
     assert_eq!(
-        FrameDecoder::decode_text_frame(r#"{"op":"pong","ts":999}"#).unwrap(),
-        StreamEvent::Pong { ts: Some(999) }
-    );
-    assert_eq!(
-        FrameDecoder::decode_text_frame(r#"{"op":"pong"}"#).unwrap(),
-        StreamEvent::Pong { ts: None }
-    );
-
-    assert_eq!(
-        FrameDecoder::decode_text_frame(
-            r#"{"op":"error","code":"FORBIDDEN_CHANNEL","message":"not enabled"}"#
-        )
-        .unwrap(),
+        decode(b"\x85\x11FORBIDDEN_CHANNELnot enabled").unwrap(),
         StreamEvent::ServerError {
             code: "FORBIDDEN_CHANNEL".into(),
-            message: "not enabled".into(),
+            message: "not enabled".into()
         }
     );
-
-    assert!(matches!(
-        FrameDecoder::decode_text_frame(r#"{"op":"unknown_op"}"#),
-        Err(StreamError::Protocol(_))
-    ));
+    for bad in [
+        &[0x83, 16][..],
+        &[0x84, 1],
+        &[0x85, 9],
+        &[0x85, 1, 255],
+        &[0xff],
+        b"{}",
+    ] {
+        assert!(matches!(decode(bad), Err(StreamError::Protocol(_))));
+    }
 
     // Config validation
     assert!(matches!(

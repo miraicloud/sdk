@@ -11,7 +11,7 @@ pub enum StreamError {
     #[error("websocket error: {0}")]
     WebSocket(#[from] Box<tokio_tungstenite::tungstenite::Error>),
 
-    /// Wire framing or JSON control protocol violation.
+    /// Wire framing or binary control protocol violation.
     #[error("protocol error: {0}")]
     Protocol(String),
 

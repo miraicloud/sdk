@@ -12,7 +12,6 @@ use miraicloud::sui::stream::{
     SuiStreamClient, compute_block_digest,
 };
 use prost::Message as _;
-use serde_json::{Value, json};
 use sui_rpc::proto::sui::rpc::v2::{
     Checkpoint, Event, ExecutedTransaction, SubscribeCheckpointsResponse,
     SubscribeTransactionsResponse, TransactionEvents, Watermark,
@@ -172,7 +171,7 @@ async fn e2e_all_four_channels_live_control_and_automatic_reconnect() {
     let expected_key = "mc1_e2e_secret_key";
     let connect_count = Arc::new(AtomicUsize::new(0));
     let seen_uris: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let seen_subscribes: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_subscribes: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
 
     let server_count = Arc::clone(&connect_count);
     let server_uris = Arc::clone(&seen_uris);
@@ -220,17 +219,12 @@ async fn e2e_all_four_channels_live_control_and_automatic_reconnect() {
                 })
                 .unwrap_or_default();
 
-            tx.send(Message::Text(
-                json!({
-                    "op": "subscribed",
-                    "channels": initial_channels,
-                    "compression": "zstd"
-                })
-                .to_string()
-                .into(),
-            ))
-            .await
-            .unwrap();
+            let mask = initial_channels.iter().fold(0, |m, c| {
+                m | (1 << Channel::from_wire_name(c).unwrap() as u8)
+            });
+            tx.send(Message::Binary(vec![0x83, mask].into()))
+                .await
+                .unwrap();
 
             if expected_conn == 1 {
                 // Stream all 4 channels on connection #1!
@@ -257,51 +251,28 @@ async fn e2e_all_four_channels_live_control_and_automatic_reconnect() {
 
                 // Process live client control frames: ping -> subscribe -> unsubscribe -> drop socket!
                 while let Some(Ok(msg)) = rx.next().await {
-                    if let Message::Text(text) = msg {
-                        let v: Value = serde_json::from_str(&text).unwrap();
-                        match v.get("op").and_then(Value::as_str) {
-                            Some("ping") => {
-                                let id = v.get("id").cloned();
-                                let pong = match id {
-                                    Some(id) => json!({ "op": "pong", "id": id }),
-                                    None => json!({ "op": "pong" }),
-                                };
-                                tx.send(Message::Text(pong.to_string().into()))
+                    if let Message::Binary(bytes) = msg {
+                        match bytes[0] {
+                            0x82 => {
+                                let mut pong = bytes.to_vec();
+                                pong[0] = 0x84;
+                                tx.send(Message::Binary(pong.into())).await.unwrap();
+                            }
+                            0x80 => {
+                                server_subscribes.lock().await.push(bytes.to_vec());
+                                tx.send(Message::Binary(vec![0x83, bytes[1]].into()))
                                     .await
                                     .unwrap();
                             }
-                            Some("subscribe") => {
-                                server_subscribes.lock().await.push(v.clone());
-                                let channels = v["channels"].clone();
-                                tx.send(Message::Text(
-                                    json!({
-                                        "op": "subscribed",
-                                        "channels": channels,
-                                        "compression": "zstd"
-                                    })
-                                    .to_string()
-                                    .into(),
-                                ))
-                                .await
-                                .unwrap();
-                            }
-                            Some("unsubscribe") => {
-                                tx.send(Message::Text(
-                                    json!({
-                                        "op": "subscribed",
-                                        "channels": ["consensus_blocks", "executed_transactions"],
-                                        "compression": "zstd"
-                                    })
-                                    .to_string()
-                                    .into(),
-                                ))
-                                .await
-                                .unwrap();
-                                // Simulate abrupt network drop after unsubscribe ack to test reconnect!
+                            0x81 => {
+                                assert_eq!(bytes.as_ref(), &[0x81, 2]);
+                                tx.send(Message::Binary(vec![0x83, 12].into()))
+                                    .await
+                                    .unwrap();
                                 drop(tx);
                                 break;
                             }
-                            _ => {}
+                            _ => panic!("unexpected control"),
                         }
                     }
                 }
@@ -474,10 +445,10 @@ async fn e2e_all_four_channels_live_control_and_automatic_reconnect() {
     server.await.unwrap();
     assert_eq!(connect_count.load(Ordering::SeqCst), 2);
 
-    // Verify live subscribe control JSON included has_events=true.
+    // Verify live subscribe control included has_events=true.
     let subs = seen_subscribes.lock().await;
     assert_eq!(subs.len(), 1);
-    assert_eq!(subs[0]["has_events"], Value::Bool(true));
+    assert_eq!(subs[0], [0x80, 14, 30, 1, 0, 7, 0]);
 
     // Verify reconnect URL reflected the LATEST live subscription state (consensus_blocks,executed_transactions, authors=7, has_events=1, non_empty=false)!
     let uris = seen_uris.lock().await;
@@ -603,17 +574,9 @@ async fn e2e_miraicloud_platform_client_sui_stream_builder() {
         .await
         .unwrap();
 
-        ws.send(Message::Text(
-            json!({
-                "op": "subscribed",
-                "channels": ["consensus_blocks", "certified_checkpoints"],
-                "compression": "zstd"
-            })
-            .to_string()
-            .into(),
-        ))
-        .await
-        .unwrap();
+        ws.send(Message::Binary(vec![0x83, 5].into()))
+            .await
+            .unwrap();
         ws.send(Message::Binary(
             make_checkpoint_frame(Channel::CertifiedCheckpoints, 42, 1_760_000_000_000, 1).into(),
         ))

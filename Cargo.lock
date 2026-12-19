@@ -788,7 +788,6 @@ dependencies = [
  "prost",
  "rustls",
  "serde",
- "serde_json",
  "sui-rpc",
  "thiserror 2.0.21",
  "tokio",

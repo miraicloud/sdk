@@ -1,7 +1,7 @@
 //! Exact customer binary wire format and reusable zstd frame decoder for MiraiCloud's unified Sui stream.
 //!
 //! Matches `api/chains/sui/services/v1/sui-stream/src/wire.ts`:
-//! - Common prefix on every binary frame: `[version=1: u8 | channel_len: u8 | channel_ascii]`
+//! - Common prefix on every data frame: `[version=1: u8 | channel_len: u8 | channel_ascii]`
 //! - Checkpoint frame (`"certified_checkpoints"` | `"executed_checkpoints"`):
 //!   `prefix + flags(1) + origin(1) + seq(8 LE) + hub_ms(8 LE) + payload_len(4 LE) + zstd_payload`
 //! - Consensus batch frame (`"consensus_blocks"`):
@@ -12,9 +12,10 @@
 
 use bytes::Bytes;
 use prost::Message as _;
-use serde_json::Value;
 use sui_rpc::proto::sui::rpc::v2::{SubscribeCheckpointsResponse, SubscribeTransactionsResponse};
-use zstd_safe::{DCtx, InBuffer, OutBuffer, ResetDirective, get_error_name, get_frame_content_size};
+use zstd_safe::{
+    DCtx, InBuffer, OutBuffer, ResetDirective, get_error_name, get_frame_content_size,
+};
 
 use super::bcs_block::SignedBlock;
 use super::config::{Channel, DEFAULT_MAX_DECOMPRESSED_BYTES};
@@ -390,9 +391,9 @@ fn decode_executed_tx_batch_body(
         }
         let payload_len = read_u32_le(frame, off + 20) as usize;
         let payload_start = off + EXECUTED_TX_HEADER_BYTES;
-        let payload_end = payload_start
-            .checked_add(payload_len)
-            .ok_or_else(|| StreamError::Protocol("executed_transactions payload_len overflow".into()))?;
+        let payload_end = payload_start.checked_add(payload_len).ok_or_else(|| {
+            StreamError::Protocol("executed_transactions payload_len overflow".into())
+        })?;
         if payload_end > frame.len() {
             return Err(StreamError::Protocol(format!(
                 "executed_transactions batch truncated at entry {idx} payload (need {payload_end}, len {})",
@@ -470,7 +471,8 @@ impl ZstdDecoder {
 
         // Trim retained scratch buffer if a previous rare frame grew past the steady-state cap.
         if self.scratch.capacity() > RETAINED_SCRATCH_CAP {
-            self.scratch = Vec::with_capacity(RETAINED_SCRATCH_CAP.min(self.max_decompressed_bytes));
+            self.scratch =
+                Vec::with_capacity(RETAINED_SCRATCH_CAP.min(self.max_decompressed_bytes));
         }
         self.scratch.clear();
 
@@ -501,9 +503,7 @@ impl ZstdDecoder {
                 Ok(&self.scratch)
             }
             Ok(None) => self.decompress_streaming(src),
-            Err(_) => Err(StreamError::Decompress(
-                "invalid zstd frame header".into(),
-            )),
+            Err(_) => Err(StreamError::Decompress("invalid zstd frame header".into())),
         }
     }
 
@@ -562,7 +562,7 @@ impl ZstdDecoder {
     }
 }
 
-/// Stateful decoder for MiraiCloud unified Sui stream binary & JSON frames.
+/// Stateful decoder for MiraiCloud unified Sui stream binary frames.
 ///
 /// Reuses a single [`ZstdDecoder`] (`zstd_safe::DCtx` + bounded scratch buffer) across all frames.
 pub struct FrameDecoder {
@@ -585,6 +585,9 @@ impl FrameDecoder {
 
     /// Decode a customer-facing binary WebSocket frame into a typed [`StreamEvent`].
     pub fn decode_binary_frame(&mut self, frame: &[u8]) -> Result<StreamEvent, StreamError> {
+        if frame.first().is_some_and(|op| op & 0x80 != 0) {
+            return Self::decode_control_frame(frame);
+        }
         let prefix = decode_frame_prefix(frame)?;
         match prefix.channel {
             Channel::CertifiedCheckpoints | Channel::ExecutedCheckpoints => {
@@ -666,75 +669,41 @@ impl FrameDecoder {
         }
     }
 
-    /// Decode a JSON text WebSocket control frame (`subscribed`, `pong`, `error`) into a [`StreamEvent`].
-    pub fn decode_text_frame(text: &str) -> Result<StreamEvent, StreamError> {
-        let value: Value = serde_json::from_str(text).map_err(|e| {
-            StreamError::Protocol(format!("invalid JSON control frame from server: {e}"))
-        })?;
-        let obj = value.as_object().ok_or_else(|| {
-            StreamError::Protocol("server JSON control frame must be an object".into())
-        })?;
-        let op = obj.get("op").and_then(Value::as_str).ok_or_else(|| {
-            StreamError::Protocol("server JSON control frame missing string \"op\"".into())
-        })?;
-
-        match op {
-            "subscribed" => {
-                let raw_channels = obj
-                    .get("channels")
-                    .and_then(Value::as_array)
-                    .ok_or_else(|| {
-                        StreamError::Protocol(
-                            "\"subscribed\" frame missing array \"channels\"".into(),
-                        )
-                    })?;
-                let mut channels = Vec::with_capacity(raw_channels.len());
-                for ch in raw_channels {
-                    let name = ch.as_str().ok_or_else(|| {
-                        StreamError::Protocol(
-                            "\"subscribed\" frame contains non-string channel entry".into(),
-                        )
-                    })?;
-                    let parsed = Channel::from_wire_name(name).ok_or_else(|| {
-                        StreamError::Protocol(format!(
-                            "\"subscribed\" frame contains unknown channel \"{name}\""
-                        ))
-                    })?;
-                    channels.push(parsed);
+    /// Decode a binary subscription acknowledgement, pong or server error.
+    pub fn decode_control_frame(frame: &[u8]) -> Result<StreamEvent, StreamError> {
+        let invalid = || StreamError::Protocol("invalid server binary control frame".into());
+        if frame.len() > 16384 {
+            return Err(invalid());
+        }
+        match frame {
+            [0x83, mask @ 0..=15] => Ok(StreamEvent::Subscribed {
+                channels: Channel::ALL
+                    .into_iter()
+                    .filter(|c| mask & (1 << *c as u8) != 0)
+                    .collect(),
+                compression: "zstd".into(),
+            }),
+            [0x84] => Ok(StreamEvent::Pong { ts: None }),
+            [0x84, 1, bytes @ ..] => {
+                let id = f64::from_le_bytes(bytes.try_into().map_err(|_| invalid())?);
+                if !id.is_finite() {
+                    return Err(invalid());
                 }
-                let compression = obj
-                    .get("compression")
-                    .and_then(Value::as_str)
-                    .unwrap_or("zstd")
-                    .to_owned();
-                Ok(StreamEvent::Subscribed {
-                    channels,
-                    compression,
-                })
-            }
-            "pong" => {
-                let ts = obj
-                    .get("ts")
-                    .or_else(|| obj.get("id"))
-                    .and_then(Value::as_u64);
+                let ts = ((0.0..=9_007_199_254_740_991.0).contains(&id) && id.fract() == 0.)
+                    .then_some(id as u64);
                 Ok(StreamEvent::Pong { ts })
             }
-            "error" => {
-                let code = obj
-                    .get("code")
-                    .and_then(Value::as_str)
-                    .unwrap_or("UNKNOWN")
-                    .to_owned();
-                let message = obj
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                Ok(StreamEvent::ServerError { code, message })
+            [0x84, 2, id @ ..] if std::str::from_utf8(id).is_ok() => {
+                Ok(StreamEvent::Pong { ts: None })
             }
-            other => Err(StreamError::Protocol(format!(
-                "unknown server control op \"{other}\""
-            ))),
+            [0x85, n, bytes @ ..] if *n != 0 && *n as usize <= bytes.len() => {
+                let (code, message) = bytes.split_at(*n as usize);
+                Ok(StreamEvent::ServerError {
+                    code: std::str::from_utf8(code).map_err(|_| invalid())?.into(),
+                    message: std::str::from_utf8(message).map_err(|_| invalid())?.into(),
+                })
+            }
+            _ => Err(invalid()),
         }
     }
 }

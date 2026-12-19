@@ -192,13 +192,7 @@ describe("Shared ZstdDecompressor & MiraiCloud.layer integration", () => {
       },
       websocket: {
         open(ws) {
-          ws.send(
-            JSON.stringify({
-              op: "subscribed",
-              channels: ["certified_checkpoints"],
-              compression: "zstd",
-            }),
-          );
+          ws.sendBinary(Uint8Array.of(0x83, 1));
         },
         message() {},
       },

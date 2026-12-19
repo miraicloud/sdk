@@ -10,7 +10,7 @@ export const executedEventItems = (batch: ExecutedTxBatchEvent): Iterable<Execut
       checkpoint: tx.checkpoint,
       watermarkCheckpoint: tx.watermarkCheckpoint,
       txDigest: tx.digest,
-      txDigestHex: tx.digestHex,
+      get txDigestHex() { return tx.digestHex; },
       eventIndex: event.eventIndex ?? i,
       event,
       transaction,

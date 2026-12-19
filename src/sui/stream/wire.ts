@@ -1,5 +1,5 @@
 /**
- * Exact customer-facing binary and JSON control wire decoder for
+ * Exact customer-facing binary data and control wire decoder for
  * `wss://api.mirai.cloud/v1/sui/mainnet/stream`.
  *
  * Mirrors `api/chains/sui/services/v1/sui-stream/src/wire.ts` and
@@ -7,19 +7,21 @@
  */
 
 import { GrpcTypes } from "@mysten/sui/grpc";
-import { Bytes, Effect, Iterable } from "effect";
+import { Effect, Iterable } from "effect";
+import { decodeControlFrame } from "./control.js";
 import { bytesToHex, decodeSignedBlock } from "./bcs.js";
 import { SuiStreamDecodeError, SuiStreamDecompressionError, SuiStreamProtocolError } from "./errors.js";
 import {
   type CertifiedCheckpointEvent,
   type Channel,
+  type SuiStreamEvent,
   type CheckpointChannel,
   type ConsensusBatchEvent,
   type ConsensusBlockEvent,
   type ExecutedCheckpointEvent,
   type ExecutedTxBatchEvent,
   type ExecutedTxEvent,
-  isChannel,
+  ALL_CHANNELS,
 } from "./types.js";
 import { ZstdDecompressor } from "../../zstd.js";
 
@@ -37,15 +39,24 @@ export const EXECUTED_TX_CUSTOMER_BODY_HEADER_BYTES = 14;
 export const EXECUTED_TX_HEADER_BYTES = 56;
 export const EXECUTED_TX_MAX_BATCH_COUNT = 64;
 
-// A BOM is part of the channel prefix and must not be silently stripped.
-const channelDecoder = new TextDecoder("utf-8", { ignoreBOM: true });
-const zstdMagic = new Uint8Array([0x28, 0xb5, 0x2f, 0xfd]);
+// Match the fixed ASCII prefix directly. Return the canonical channel
+// string without allocating a decoded string or byte view for every frame.
+function frameChannel(buf: Uint8Array): Channel | undefined {
+  outer: for (const channel of ALL_CHANNELS) {
+    if (buf[1] !== channel.length) continue;
+    for (let i = 0; i < channel.length; i++) {
+      if (buf[i + 2] !== channel.charCodeAt(i)) continue outer;
+    }
+    return channel;
+  }
+  return undefined;
+}
 
-/** RFC 8878 standalone zstd frame magic (`0xFD2FB528` LE -> `28 B5 2F FD`). */
+/** RFC 8878 standalone zstd frame magic. */
 export const isZstdFrame = (buf: Uint8Array, offset = 0): boolean =>
   Number.isInteger(offset) &&
   offset >= 0 &&
-  Bytes.Equivalence(buf.subarray(offset, offset + zstdMagic.length), zstdMagic);
+  buf[offset] === 0x28 && buf[offset + 1] === 0xb5 && buf[offset + 2] === 0x2f && buf[offset + 3] === 0xfd;
 
 export interface RawCheckpointFrame {
   readonly _tag: "RawCheckpointFrame";
@@ -101,7 +112,7 @@ export interface RawExecutedTxBatchFrame {
 
 export type RawBinaryFrame = RawCheckpointFrame | RawConsensusBatchFrame | RawExecutedTxBatchFrame;
 
-/** Parse and strictly validate a raw customer-facing binary frame without decompressing payloads. */
+/** Parse and strictly validate a raw customer-facing data frame without decompressing payloads. */
 export const parseBinaryFrame = Effect.fnUntraced(function* (
   buf: Uint8Array,
 ): Effect.fn.Return<RawBinaryFrame, SuiStreamProtocolError> {
@@ -121,11 +132,9 @@ export const parseBinaryFrame = Effect.fnUntraced(function* (
       message: `binary frame truncated in channel name prefix (need ${bodyOffset} bytes, have ${buf.byteLength})`,
     });
   }
-  const channel = channelDecoder.decode(buf.subarray(2, bodyOffset));
+  const channel = frameChannel(buf);
+  if (!channel) return yield* new SuiStreamProtocolError({ message: "unknown binary frame channel" });
   const invalid = (message: string) => new SuiStreamProtocolError({ message, channel });
-  if (!isChannel(channel)) {
-    return yield* invalid(`unknown binary frame channel "${channel}"`);
-  }
 
   const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   if (channel === "certified_checkpoints" || channel === "executed_checkpoints") {
@@ -257,14 +266,15 @@ const decodeProtobuf = <A>(
       }),
   });
 
-/** Parse, zstd-decompress, and fully decode a customer-facing binary frame into typed structs. */
+/** Decode a binary control or decompress and decode a data frame. */
 export const decodeBinaryFrame: (
   buf: Uint8Array,
 ) => Effect.Effect<
-  CertifiedCheckpointEvent | ExecutedCheckpointEvent | ConsensusBatchEvent | ExecutedTxBatchEvent,
+  SuiStreamEvent,
   SuiStreamProtocolError | SuiStreamDecompressionError | SuiStreamDecodeError,
   ZstdDecompressor
 > = Effect.fn("SuiStream.decodeBinaryFrame")(function* (buf: Uint8Array) {
+  if ((buf[0] ?? 0) >= 0x80) return yield* decodeControlFrame(buf);
   const zstd = yield* ZstdDecompressor;
   const frame = yield* parseBinaryFrame(buf);
   const decompress = (payload: Uint8Array) =>
@@ -303,6 +313,7 @@ export const decodeBinaryFrame: (
       Effect.fnUntraced(function* (entry) {
         const rawBcs = yield* decompress(entry.payload);
         const block = yield* decodeSignedBlock(rawBcs, frame.channel);
+        let hex: string | undefined;
         return {
           epoch: entry.epoch,
           round: entry.round,
@@ -312,7 +323,7 @@ export const decodeBinaryFrame: (
           hasTxs: entry.hasTxs,
           origin: entry.origin,
           digest: entry.digest,
-          digestHex: bytesToHex(entry.digest),
+          get digestHex(): string { return hex ??= bytesToHex(this.digest); },
           compressedBytes: entry.payload.byteLength,
           rawBytes: rawBcs.byteLength,
           block,
@@ -333,6 +344,7 @@ export const decodeBinaryFrame: (
     Effect.fnUntraced(function* (entry) {
       const raw = yield* decompress(entry.payload);
       const response = yield* decodeProtobuf(GrpcTypes.SubscribeTransactionsResponse, raw, frame.channel);
+      let hex: string | undefined;
       return {
         checkpoint: entry.checkpoint,
         watermarkCheckpoint: entry.watermarkCheckpoint,
@@ -341,7 +353,7 @@ export const decodeBinaryFrame: (
         isWatermarkTick: entry.isWatermarkTick,
         origin: entry.origin,
         digest: entry.digest,
-        digestHex: bytesToHex(entry.digest),
+        get digestHex(): string { return hex ??= bytesToHex(this.digest); },
         compressedLen: entry.payload.byteLength,
         rawLen: raw.byteLength,
         response,
@@ -361,5 +373,6 @@ export const decodeBinaryFrame: (
   } satisfies ExecutedTxBatchEvent;
 });
 
-export { decodeTextFrame } from "./control.js";
+export { decodeControlFrame };
+export { encodeControlFrame, type ClientControl, type ServerControl } from "./control-frame.js";
 export { flattenExecutedEvents } from "./events.js";
