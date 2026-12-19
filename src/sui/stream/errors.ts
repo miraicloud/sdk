@@ -5,13 +5,14 @@
  * exhaustively with `Effect.catchTag(...)` and `Stream.catchTag(...)`.
  */
 
-import { Data } from "effect";
+import { Cause, Data, Match, Redacted } from "effect";
 
 /** WebSocket handshake, transport, or send failure. */
 export class SuiStreamConnectionError extends Data.TaggedError("SuiStreamConnectionError")<{
   readonly message: string;
   readonly url?: string | undefined;
   readonly code?: number | undefined;
+  /** Authenticated transport causes are wrapped in Redacted to keep request credentials out of logs. */
   readonly cause?: unknown;
 }> {}
 
@@ -63,13 +64,16 @@ export type SuiStreamError =
 /** Terminal HTTP upgrade (`401`, `403`, `429`) and WebSocket close (`4401`, `4403`, `4429`) codes that must NOT be auto-retried. */
 export const NON_RETRYABLE_CLOSE_CODES: ReadonlySet<number> = new Set([401, 403, 429, 4401, 4403, 4429]);
 
+const isInvalidArgument = (cause: unknown): boolean =>
+  Cause.isIllegalArgumentError(Redacted.isRedacted(cause) ? Redacted.value(cause) : cause);
+
 /** Whether an error represents a transient transport/disconnect condition eligible for automatic reconnect. */
-export const isRetryableError = (error: SuiStreamError): boolean => {
-  if (error._tag === "SuiStreamConnectionError") {
-    return error.code === undefined || !NON_RETRYABLE_CLOSE_CODES.has(error.code);
-  }
-  if (error._tag === "SuiStreamClosedError") {
-    return error.code === undefined || !NON_RETRYABLE_CLOSE_CODES.has(error.code);
-  }
-  return false;
-};
+export const isRetryableError = Match.type<SuiStreamError>().pipe(
+  Match.when({ _tag: "SuiStreamConnectionError", cause: isInvalidArgument }, () => false),
+  Match.tag(
+    "SuiStreamConnectionError",
+    "SuiStreamClosedError",
+    ({ code }) => code === undefined || !NON_RETRYABLE_CLOSE_CODES.has(code),
+  ),
+  Match.orElse(() => false),
+);

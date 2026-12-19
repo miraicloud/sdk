@@ -4,7 +4,21 @@
 
 import { describe, expect, test } from "bun:test";
 import { GrpcTypes } from "@mysten/sui/grpc";
-import { Duration, Effect, Exit, Layer, Redacted, Schedule, Scope, Stream } from "effect";
+import {
+  Cause,
+  Duration,
+  Effect,
+  Exit,
+  Fiber,
+  Layer,
+  Random,
+  Redacted,
+  Schedule,
+  Scope,
+  Stream,
+} from "effect";
+import { Socket } from "effect/socket";
+import { TestClock } from "effect/testing";
 import * as RootSdk from "../src/index.js";
 import * as SuiSdk from "../src/sui/index.js";
 import {
@@ -14,13 +28,16 @@ import {
   bytesToHex,
   decodeBinaryFrame,
   decodeSignedBlock,
+  decodeSignedBlockSync,
   decodeTextFrame,
   DEFAULT_SUI_STREAM_ENDPOINT,
+  defaultReconnectSchedule,
   FLAG_HAS_EVENTS,
   FLAG_HAS_TXS,
   FLAG_WATERMARK_TICK,
   FLAG_ZSTD,
   flattenExecutedEvents,
+  parseBinaryFrame,
   SuiStream,
   SuiStreamClosedError,
   SuiStreamConfig,
@@ -28,6 +45,8 @@ import {
   type SuiStreamError,
   type SuiStreamEvent,
   SuiStreamServerError,
+  type WebSocketEventLike,
+  type WebSocketLike,
   WIRE_VERSION,
   ZstdDecompressor,
 } from "../src/sui/stream/index.js";
@@ -431,11 +450,14 @@ describe("SignedBlock BCS decoder (Block::V1, V2, V3)", () => {
       new Uint8Array([]),
       new Uint8Array([3, 0, 0, 0]), // unknown variant 3
       new Uint8Array([0x80, 0x00]), // non-canonical ULEB128
+      new Uint8Array([0xff, 0xff, 0xff, 0xff, 0x10]), // ULEB128 u32 overflow
       valid.subarray(0, 10), // truncated header
       withTrailing, // trailing garbage
     ];
 
+    expect(decodeSignedBlockSync(valid)).toEqual(Effect.runSync(decodeSignedBlock(valid)));
     for (const bad of badCases) {
+      expect(() => decodeSignedBlockSync(bad)).toThrow();
       const res = await Effect.runPromise(Effect.result(decodeSignedBlock(bad)));
       expect(res._tag).toBe("Failure");
       if (res._tag === "Failure") {
@@ -785,6 +807,51 @@ describe("Wire frame decoding (all 4 channels + zstd + protobuf + BCS)", () => {
     }
   });
 
+  test("binary frame parsing is lazy, repeatable, and rejects every truncated prefix", () => {
+    const frame = encodeCustomerCheckpointFrame(
+      "certified_checkpoints",
+      55n,
+      1000,
+      1,
+      Bun.zstdCompressSync(makeCheckpointProtoBytes(55n, "test")),
+    );
+    const parse = parseBinaryFrame(frame);
+    frame[0] = 42;
+    expect(Effect.runSync(Effect.result(parse))._tag).toBe("Failure");
+    frame[0] = WIRE_VERSION;
+    expect(Effect.runSync(parse)).toMatchObject({ channel: "certified_checkpoints", seq: 55n });
+    for (let end = 0; end < frame.length; end++) {
+      const result = Effect.runSync(Effect.result(parseBinaryFrame(frame.subarray(0, end))));
+      expect(result._tag === "Failure" && result.failure._tag).toBe("SuiStreamProtocolError");
+    }
+  });
+
+  test("control schemas validate acknowledgments and tolerate missing or malformed optional metadata", () => {
+    for (const raw of [
+      "[]",
+      "null",
+      "false",
+      "{}",
+      '{"op":"subscribed","channels":["unknown"],"compression":"zstd"}',
+      '{"op":"subscribed","channels":[],"compression":"gzip"}',
+      '{"op":"subscribed","compression":"zstd"}',
+    ]) {
+      const result = Effect.runSync(Effect.result(decodeTextFrame(raw)));
+      expect(result._tag === "Failure" && result.failure._tag).toBe("SuiStreamProtocolError");
+    }
+    expect(Effect.runSync(decodeTextFrame('{"op":"pong","id":12,"ts":false}'))).toEqual({
+      _tag: "Pong",
+      id: 12,
+      ts: 12,
+    });
+    expect(Effect.runSync(decodeTextFrame('{"op":"pong","id":{},"extra":true}'))).toEqual({ _tag: "Pong" });
+    expect(Effect.runSync(decodeTextFrame('{"op":"error","code":42,"message":null}'))).toEqual({
+      _tag: "ServerError",
+      code: "SERVER_ERROR",
+      message: "unknown server error",
+    });
+  });
+
   test("decodes server JSON control frames (subscribed, pong, error) and rejects invalid JSON/ops", async () => {
     const sub = await Effect.runPromise(
       decodeTextFrame(JSON.stringify({ op: "subscribed", channels: ["consensus_blocks"], compression: "zstd" })),
@@ -829,6 +896,19 @@ describe("Wire frame decoding (all 4 channels + zstd + protobuf + BCS)", () => {
     expect(parsed.searchParams.get("has_events")).toBe("1");
     expect(parsed.searchParams.get("api_key")).toBeNull();
 
+    const override = new URL(
+      buildStreamUrl(
+        DEFAULT_SUI_STREAM_ENDPOINT + "?keep=one&keep=two&channels=old&api_key=old#fragment",
+        { channels: [], authors: [], hasEvents: false },
+        "key +/=",
+      ),
+    );
+    expect(override.searchParams.getAll("keep")).toEqual(["one", "two"]);
+    expect(override.searchParams.getAll("channels")).toEqual([""]);
+    expect(override.searchParams.getAll("api_key")).toEqual(["key +/="]);
+    expect(override.searchParams.has("authors")).toBe(false);
+    expect(override.hash).toBe("#fragment");
+
     const urlWithoutEvents = buildStreamUrl(
       DEFAULT_SUI_STREAM_ENDPOINT,
       { channels: ["executed_transactions"], hasEvents: false },
@@ -839,6 +919,35 @@ describe("Wire frame decoding (all 4 channels + zstd + protobuf + BCS)", () => {
 });
 
 // ---- 3. Local Bun WebSocket E2E tests ----
+
+class TestSocket implements WebSocketLike {
+  binaryType = "arraybuffer";
+  readonly sent: string[] = [];
+  readonly closes: Array<[number | undefined, string | undefined]> = [];
+  readonly listeners = new Map<string, Set<(event: WebSocketEventLike) => void>>();
+
+  constructor(public readyState = 1) {}
+
+  addEventListener(type: string, listener: (event: WebSocketEventLike) => void) {
+    const set = this.listeners.get(type) ?? new Set();
+    set.add(listener);
+    this.listeners.set(type, set);
+  }
+  removeEventListener(type: string, listener: (event: WebSocketEventLike) => void) {
+    this.listeners.get(type)?.delete(listener);
+  }
+  emit(type: string, event: WebSocketEventLike) {
+    for (const listener of this.listeners.get(type) ?? []) listener(event);
+  }
+  send(data: string | Uint8Array | ArrayBuffer) {
+    this.sent.push(String(data));
+  }
+  close(code?: number, reason?: string) {
+    this.closes.push([code, reason]);
+    this.readyState = 3;
+    this.emit("close", { code, reason, wasClean: true });
+  }
+}
 
 describe("SuiStream E2E against local Bun WebSocket server", () => {
   test("SuiStream.connect: scoped lifecycle, auth header, live subscribe/unsubscribe/ping, all 3 channels, and clean Scope teardown", async () => {
@@ -951,7 +1060,7 @@ describe("SuiStream E2E against local Bun WebSocket server", () => {
       );
 
       // Wait briefly for server close callback after Scope exit.
-      await new Promise((r) => setTimeout(r, 30));
+      await Effect.runPromise(Effect.sleep("30 millis"));
 
       expect(receivedAuthHeaders).toEqual(["Bearer mc1_test_key_123"]);
       expect(new URL(receivedUrls[0]!).searchParams.get("channels")).toBe("certified_checkpoints");
@@ -1385,35 +1494,7 @@ describe("SuiStream E2E against local Bun WebSocket server", () => {
   });
 
   test("session.close() ends stream cleanly and rejects subsequent sends with SuiStreamClosedError; custom webSocketFactory DI works", async () => {
-    const sent: string[] = [];
-    const listeners = new Map<string, Set<(ev: any) => void>>();
-    let state = 1; // OPEN
-
-    const mockWs = {
-      get readyState() {
-        return state;
-      },
-      binaryType: "arraybuffer",
-      send(data: string | Uint8Array | ArrayBuffer) {
-        sent.push(String(data));
-      },
-      close() {
-        state = 3;
-        for (const fn of listeners.get("close") ?? []) fn({ code: 1000, reason: "closed", wasClean: true });
-      },
-      addEventListener(type: string, fn: (ev: any) => void) {
-        let set = listeners.get(type);
-        if (!set) {
-          set = new Set();
-          listeners.set(type, set);
-        }
-        set.add(fn);
-      },
-      removeEventListener(type: string, fn: (ev: any) => void) {
-        listeners.get(type)?.delete(fn);
-      },
-    };
-
+    const mockWs = new TestSocket();
     let capturedHeaders: Readonly<Record<string, string>> = {};
     const customLayer = SuiStream.layer.pipe(
       Layer.provide(
@@ -1435,9 +1516,7 @@ describe("SuiStream E2E against local Bun WebSocket server", () => {
           const session = yield* sui.connect();
 
           // Inject a non-fatal server error frame and verify it emits as ServerErrorEvent by default
-          for (const fn of listeners.get("message") ?? []) {
-            fn({ data: JSON.stringify({ op: "error", code: "UNKNOWN_OP", message: "bad op" }) });
-          }
+          mockWs.emit("message", { data: JSON.stringify({ op: "error", code: "UNKNOWN_OP", message: "bad op" }) });
           yield* session.close();
 
           const drained = yield* Stream.runCollect(session.events);
@@ -1453,7 +1532,192 @@ describe("SuiStream E2E against local Bun WebSocket server", () => {
     if (out.sendAfterClose._tag === "Failure") {
       expect(out.sendAfterClose.failure).toBeInstanceOf(SuiStreamClosedError);
     }
-    expect(sent).toEqual([]);
+    expect(mockWs.sent).toEqual([]);
+  });
+
+  test("reconnect delays keep varying within the 30 second cap", () => {
+    const delays = Effect.runSync(
+      Effect.gen(function* () {
+        const step = yield* Schedule.toStep(defaultReconnectSchedule);
+        const retry = step(0, new SuiStreamConnectionError({ message: "try again" }));
+        return yield* Effect.replicateEffect(
+          Effect.map(retry, ([, delay]) => Duration.toMillis(delay)),
+          14,
+        );
+      }).pipe(Random.withSeed(10)),
+    );
+    expect(delays[0]).toBeGreaterThanOrEqual(200);
+    expect(delays[0]).toBeLessThanOrEqual(300);
+    expect(Math.max(...delays)).toBe(30_000);
+    expect(Math.min(...delays.slice(8))).toBeLessThan(30_000);
+  });
+
+  test("connect uses the Effect WebSocketConstructor service and respects explicit factory overrides", async () => {
+    const created: Array<[string, Socket.WebSocketConstructorOptions | undefined]> = [];
+    const constructor = Layer.succeed(Socket.WebSocketConstructor, (url, options) => {
+      created.push([url, options]);
+      return new TestSocket();
+    });
+    const config = { apiKey: Redacted.make("test key") };
+    const connect = SuiStream.use((sui) => sui.connect()).pipe(Effect.scoped);
+    const custom = new TestSocket();
+    await Effect.runPromise(
+      Effect.all([
+        connect.pipe(Effect.provide(SuiStream.layerLive({ ...config, authMode: "header" }))),
+        connect.pipe(Effect.provide(SuiStream.layerLive({ ...config, authMode: "query" }))),
+        connect.pipe(Effect.provide(SuiStream.layerLive({ ...config, webSocketFactory: () => custom }))),
+      ]).pipe(Effect.provide(constructor)),
+    );
+    expect(created).toEqual([
+      [DEFAULT_SUI_STREAM_ENDPOINT, { headers: { Authorization: "Bearer test key" } }],
+      [DEFAULT_SUI_STREAM_ENDPOINT + "?api_key=test+key", undefined],
+    ]);
+    expect(custom.closes).toEqual([[1000, "scope closed"]]);
+  });
+
+  test("closing a shared session releases all fibers waiting for a frame", async () => {
+    const ws = new TestSocket();
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const session = yield* SuiStream.use((sui) => sui.connect());
+        const consume = session.events.pipe(Stream.runCollect, Effect.forkChild({ startImmediately: true }));
+        const first = yield* consume;
+        const second = yield* consume;
+        yield* session.close();
+        expect(yield* Fiber.join(first)).toEqual([]);
+        expect(yield* Fiber.join(second)).toEqual([]);
+      }).pipe(
+        Effect.scoped,
+        Effect.timeout("1 second"),
+        Effect.provide(SuiStream.layerLive({ apiKey: Redacted.make("key"), webSocketFactory: () => ws })),
+      ),
+    );
+  });
+
+  test("keepalive and default ping IDs follow the Effect clock and stop on explicit close", async () => {
+    const ws = new TestSocket();
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const sui = yield* SuiStream;
+        const session = yield* sui.connect();
+        const ping = session.ping();
+        yield* TestClock.adjust("9 millis");
+        expect(ws.sent).toEqual([]);
+        yield* ping;
+        yield* TestClock.adjust("21 millis");
+        yield* session.subscribe({ channels: [], authors: null, nonEmpty: false, hasEvents: false });
+        yield* session.unsubscribe(["consensus_blocks"]);
+        yield* session.close(4000, "done");
+        yield* session.close();
+        yield* TestClock.adjust("1 second");
+        expect(ws.sent.map((s) => JSON.parse(s))).toEqual([
+          { op: "ping", id: 9 },
+          { op: "ping", id: 10 },
+          { op: "ping", id: 20 },
+          { op: "ping", id: 30 },
+          { op: "subscribe", channels: [], authors: null, non_empty: false, has_events: false },
+          { op: "unsubscribe", channels: ["consensus_blocks"] },
+        ]);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          SuiStream.layerLive({
+            apiKey: Redacted.make("key"),
+            pingInterval: "10 millis",
+            webSocketFactory: () => ws,
+          }),
+        ),
+        Effect.provide(TestClock.layer()),
+      ),
+    );
+    expect(ws.closes).toEqual([[4000, "done"]]);
+  });
+
+  test("interrupting a handshake closes only its socket before the caller scope exits", async () => {
+    const pending = new TestSocket(0);
+    const open = new TestSocket();
+    const sockets = [open, pending];
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const sui = yield* SuiStream;
+        const session = yield* sui.connect();
+        const connecting = yield* sui.connect().pipe(Effect.forkChild({ startImmediately: true }));
+        expect(pending.listeners.get("open")?.size).toBe(1);
+        yield* Fiber.interrupt(connecting);
+        expect(pending.listeners.get("open")?.size).toBe(0);
+        expect(pending.listeners.get("message")?.size).toBe(0);
+        expect(pending.closes).toEqual([[1000, "scope closed"]]);
+        yield* session.ping("still open");
+        expect(open.closes).toEqual([]);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          SuiStream.layerLive({ apiKey: Redacted.make("key"), webSocketFactory: () => sockets.shift()! }),
+        ),
+      ),
+    );
+    expect(open.closes).toEqual([[1000, "scope closed"]]);
+    expect(pending.closes).toHaveLength(1);
+  });
+
+  test("a socket returned by an interrupted async factory is released", async () => {
+    const ws = new TestSocket();
+    const pending = Promise.withResolvers<WebSocketLike>();
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const sui = yield* SuiStream;
+        const connecting = yield* sui.connect().pipe(Effect.forkChild({ startImmediately: true }));
+        yield* Fiber.interrupt(connecting);
+        pending.resolve(ws);
+        yield* Effect.yieldNow;
+        expect(ws.closes).toEqual([[1000, "scope closed"]]);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          SuiStream.layerLive({ apiKey: Redacted.make("key"), webSocketFactory: () => pending.promise }),
+        ),
+      ),
+    );
+  });
+
+  test("custom byte views, Blobs and text drain in order before an unexpected close", async () => {
+    const ws = new TestSocket();
+    Object.defineProperty(ws, "binaryType", { value: "blob", writable: false });
+    const bytes = encodeCustomerCheckpointFrame(
+      "executed_checkpoints",
+      42n,
+      1000,
+      0,
+      Bun.zstdCompressSync(makeCheckpointProtoBytes(42n, "digest")),
+    );
+    const padded = new Uint8Array(bytes.length + 10);
+    padded.set(bytes, 3);
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const session = yield* SuiStream.use((sui) => sui.connect());
+        ws.emit("message", { data: new DataView(padded.buffer, 3, bytes.length) });
+        ws.emit("message", { data: new Blob([new Uint8Array(bytes)]) });
+        ws.emit("message", { data: '{"op":"pong","id":"ok"}' });
+        ws.close(4403, "forbidden");
+        const tags: string[] = [];
+        const result = yield* session.events.pipe(
+          Stream.runForEach((event) => Effect.sync(() => tags.push(event._tag))),
+          Effect.result,
+        );
+        expect(tags).toEqual(["ExecutedCheckpoint", "ExecutedCheckpoint", "Pong"]);
+        expect(result._tag === "Failure" && result.failure).toMatchObject({
+          _tag: "SuiStreamClosedError",
+          code: 4403,
+          reason: "forbidden",
+          wasClean: true,
+        });
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          SuiStream.layerLive({ apiKey: Redacted.make("key"), webSocketFactory: async () => ws }),
+        ),
+      ),
+    );
   });
 
   test("periodic pingInterval runs at 1x cadence in Scope and stops when Scope closes", async () => {
@@ -1512,11 +1776,37 @@ describe("SuiStream E2E against local Bun WebSocket server", () => {
 
       await Effect.runPromise(Scope.close(scope, Exit.void));
       const countAtClose = pingTimes.length;
-      await new Promise((r) => setTimeout(r, intervalMs * 2.5));
+      await Effect.runPromise(Effect.sleep(Duration.millis(intervalMs * 2.5)));
       expect(pingTimes.length).toBe(countAtClose);
     } finally {
       server.stop(true);
     }
+  });
+
+  test("invalid endpoints and nested HTTP rejections fail through the typed stream without retry", async () => {
+    const config = { apiKey: Redacted.make("key") };
+    const failure = SuiStream.use((sui) => Stream.runDrain(sui.stream())).pipe(Effect.flip);
+    const invalid = await Effect.runPromise(
+      failure.pipe(Effect.provide(SuiStream.layerLive({ ...config, endpoint: "invalid" }))),
+    );
+    expect(invalid).toBeInstanceOf(SuiStreamConnectionError);
+
+    let calls = 0;
+    const rejected = await Effect.runPromise(
+      failure.pipe(
+        Effect.provide(
+          SuiStream.layerLive({
+            ...config,
+            webSocketFactory: async () => {
+              calls++;
+              throw { status: 0, error: { statusCode: 403 }, message: "forbidden" };
+            },
+          }),
+        ),
+      ),
+    );
+    expect(calls).toBe(1);
+    expect(rejected).toMatchObject({ _tag: "SuiStreamConnectionError", code: 403 });
   });
 
   test("HTTP 401, 403, and 429 upgrade rejections fail fast with SuiStreamConnectionError.code and zero retries", async () => {
@@ -1566,6 +1856,38 @@ describe("SuiStream E2E against local Bun WebSocket server", () => {
     }
   });
 
+  test("Effect cause formatting redacts original authenticated factory errors", async () => {
+    const secret = "my key+/=";
+    const cause = new Error(`failed with Bearer ${secret}`);
+    const exit = await Effect.runPromiseExit(
+      SuiStream.use((sui) => sui.connect()).pipe(
+        Effect.scoped,
+        Effect.provide(
+          SuiStream.layerLive({
+            apiKey: Redacted.make(secret),
+            authMode: "query",
+            webSocketFactory: (url) => {
+              cause.message += ` at ${url}`;
+              throw cause;
+            },
+          }),
+        ),
+      ),
+    );
+    expect(Exit.isFailure(exit)).toBe(true);
+    if (Exit.isFailure(exit)) {
+      const message = Cause.pretty(exit.cause);
+      expect(message).toContain("<redacted>");
+      expect(message).not.toContain(secret);
+      expect(message).not.toContain("my+key%2B%2F%3D");
+      const error = Cause.squash(exit.cause);
+      expect(error).toBeInstanceOf(SuiStreamConnectionError);
+      if (error instanceof SuiStreamConnectionError) {
+        expect(Redacted.isRedacted(error.cause) && Redacted.value(error.cause)).toBe(cause);
+      }
+    }
+  });
+
   test("authMode: 'query' scrubs raw and URL-encoded apiKey from SuiStreamConnectionError.message", async () => {
     const secret = "mc1_super_secret+key/with=chars";
     const encodedSecret = encodeURIComponent(secret);
@@ -1579,31 +1901,10 @@ describe("SuiStream E2E against local Bun WebSocket server", () => {
           authMode: "query",
           webSocketFactory: (url) => {
             attempts++;
-            const listeners = new Map<string, Set<(ev: any) => void>>();
-            const ws = {
-              readyState: 0, // CONNECTING
-              binaryType: "arraybuffer",
-              send() {},
-              close() {},
-              addEventListener(type: string, fn: (ev: any) => void) {
-                let set = listeners.get(type);
-                if (!set) {
-                  set = new Set();
-                  listeners.set(type, set);
-                }
-                set.add(fn);
-                if (type === "error") {
-                  queueMicrotask(() => {
-                    fn({
-                      message: `WebSocket connection to '${url}' failed (raw=${secret}): Unexpected server response: 401`,
-                    });
-                  });
-                }
-              },
-              removeEventListener(type: string, fn: (ev: any) => void) {
-                listeners.get(type)?.delete(fn);
-              },
-            };
+            const ws = new TestSocket(0);
+            queueMicrotask(() => ws.emit("error", {
+              message: `WebSocket connection to '${url}' failed (raw=${secret}): Unexpected server response: 401`,
+            }));
             return ws;
           },
         }),

@@ -13,25 +13,23 @@
  */
 
 import {
-  Cause,
+  Clock,
   Context,
-  Deferred,
   Duration,
   Effect,
   Exit,
+  Filter,
   Layer,
-  Queue,
-  Redacted,
-  type Scope,
+  Option,
+  Schedule,
+  Scope,
   Stream,
 } from "effect";
+import { Socket } from "effect/socket";
 import type { MiraiCloudConfig } from "../../config.js";
 import { ZstdDecompressor, type ZstdDecompressorShape } from "../../zstd.js";
 import {
-  buildStreamUrl,
   defaultReconnectSchedule,
-  makeDefaultWebSocketFactory,
-  shouldUseQueryApiKey,
   SuiStreamConfig,
   type SuiStreamConfigInput,
   type SuiStreamConfigOverrides,
@@ -39,12 +37,9 @@ import {
   type WebSocketEventLike,
   type WebSocketLike,
 } from "./config.js";
-import {
-  SuiStreamClosedError,
-  SuiStreamConnectionError,
-  type SuiStreamError,
-  SuiStreamServerError,
-} from "./errors.js";
+import { type SuiStreamError, SuiStreamServerError } from "./errors.js";
+import { executedEventItems } from "./events.js";
+import { openSocket } from "./socket.js";
 import type {
   CertifiedCheckpointEvent,
   Channel,
@@ -59,10 +54,7 @@ import type {
   SubscribeOptions,
   SuiStreamEvent,
 } from "./types.js";
-import { decodeBinaryFrame, decodeTextFrame, flattenExecutedEvents } from "./wire.js";
-
-const WS_CONNECTING = 0;
-const WS_OPEN = 1;
+import { decodeBinaryFrame, decodeTextFrame } from "./wire.js";
 
 /** Live scoped WebSocket session returned by `SuiStream.connect(...)`. */
 export interface SuiStreamSession {
@@ -109,331 +101,58 @@ export interface SuiStreamShape {
   readonly executedEvents: () => Stream.Stream<ExecutedEventItem, SuiStreamError>;
 }
 
-type RawIncoming =
-  | { readonly _tag: "Text"; readonly text: string }
-  | { readonly _tag: "Binary"; readonly bytes: Uint8Array }
-  | { readonly _tag: "Blob"; readonly blob: Blob };
-
-const extractCloseInfo = (
-  event: unknown,
-): { readonly code?: number | undefined; readonly reason?: string | undefined; readonly wasClean?: boolean | undefined } => {
-  if (typeof event !== "object" || event === null) return {};
-  const e = event as { readonly code?: unknown; readonly reason?: unknown; readonly wasClean?: unknown };
-  return {
-    code: typeof e.code === "number" ? e.code : undefined,
-    reason: typeof e.reason === "string" ? e.reason : undefined,
-    wasClean: typeof e.wasClean === "boolean" ? e.wasClean : undefined,
-  };
-};
-
-const extractErrorMessage = (event: unknown): string => {
-  if (event instanceof Error) return event.message;
-  if (typeof event === "object" && event !== null) {
-    const e = event as { readonly message?: unknown; readonly error?: unknown };
-    if (typeof e.message === "string" && e.message !== "") return e.message;
-    if (e.error instanceof Error) return e.error.message;
-  }
-  return "WebSocket transport error";
-};
-
-const HTTP_STATUS_RE = /(?:status(?:\s+code)?|server\s+response|HTTP)[:\s]+([1-5]\d{2})\b/i;
-
-const readNumericStatus = (obj: unknown): number | undefined => {
-  if (typeof obj !== "object" || obj === null) return undefined;
-  const o = obj as { readonly status?: unknown; readonly statusCode?: unknown; readonly error?: unknown };
-  for (const candidate of [o.status, o.statusCode]) {
-    if (typeof candidate === "number" && Number.isInteger(candidate) && candidate >= 100 && candidate <= 599) {
-      return candidate;
-    }
-  }
-  if (o.error !== undefined && o.error !== obj) {
-    return readNumericStatus(o.error);
-  }
-  return undefined;
-};
-
-const extractHttpStatus = (event: unknown, message: string): number | undefined => {
-  const direct = readNumericStatus(event);
-  if (direct !== undefined) return direct;
-  const match = HTTP_STATUS_RE.exec(message);
-  if (match?.[1] !== undefined) {
-    const parsed = Number(match[1]);
-    if (Number.isInteger(parsed) && parsed >= 100 && parsed <= 599) return parsed;
-  }
-  return undefined;
-};
-
-const scrubSecret = (text: string, secret: string): string => {
-  if (secret === "") return text;
-  let out = text.replaceAll(secret, "<redacted>");
-  const encoded = encodeURIComponent(secret);
-  if (encoded !== secret) {
-    out = out.replaceAll(encoded, "<redacted>");
-  }
-  return out;
-};
-
-const decodeIncoming = (
-  raw: RawIncoming,
+const openSession = Effect.fnUntraced(function* (
+  scope: Scope.Closeable,
+  config: SuiStreamConfigShape,
   zstd: ZstdDecompressorShape,
-  failOnServerError: boolean,
-): Effect.Effect<SuiStreamEvent, SuiStreamError> => {
-  if (raw._tag === "Text") {
-    return Effect.flatMap(decodeTextFrame(raw.text), (event) => {
-      if (failOnServerError && event._tag === "ServerError") {
-        return Effect.fail(new SuiStreamServerError({ code: event.code, message: event.message }));
-      }
-      return Effect.succeed(event);
-    });
+  options?: ConnectOptions,
+): Effect.fn.Return<SuiStreamSession, SuiStreamError, Scope.Scope> {
+  const { frames, send } = yield* openSocket(config, options);
+  const ping = (id?: string | number) =>
+    id === undefined
+      ? Clock.currentTimeMillis.pipe(Effect.flatMap((id) => send({ op: "ping", id })))
+      : send({ op: "ping", id });
+
+  const interval = Duration.fromInput(config.pingInterval ?? Duration.zero);
+  if (Option.isSome(interval) && Duration.isFinite(interval.value) && Duration.isPositive(interval.value)) {
+    yield* ping().pipe(Effect.ignore, Effect.schedule(Schedule.spaced(interval.value)), Effect.forkScoped);
   }
-  if (raw._tag === "Binary") {
-    return decodeBinaryFrame(raw.bytes).pipe(Effect.provideService(ZstdDecompressor, zstd));
-  }
-  return Effect.tryPromise({
-    try: async () => new Uint8Array(await raw.blob.arrayBuffer()),
-    catch: (cause) =>
-      new SuiStreamConnectionError({
-        message: `failed to read binary WebSocket Blob: ${cause instanceof Error ? cause.message : String(cause)}`,
-        cause,
+
+  const events = frames.pipe(
+    Stream.mapEffect(
+      Effect.fnUntraced(function* (frame) {
+        if (typeof frame !== "string") return yield* decodeBinaryFrame(frame);
+        const event = yield* decodeTextFrame(frame);
+        if (options?.failOnServerError && event._tag === "ServerError") {
+          return yield* new SuiStreamServerError({ code: event.code, message: event.message });
+        }
+        return event;
       }),
-  }).pipe(
-    Effect.flatMap((bytes) =>
-      decodeBinaryFrame(bytes).pipe(Effect.provideService(ZstdDecompressor, zstd)),
     ),
+    Stream.provideService(ZstdDecompressor, zstd),
   );
-};
+
+  return {
+    events,
+    subscribe: (opts) => send({ ...opts, op: "subscribe" }),
+    unsubscribe: (channels) => send({ op: "unsubscribe", channels }),
+    ping,
+    close: (code = 1000, reason = "client closed") =>
+      Scope.close(scope, Exit.succeed(new Socket.CloseEvent(code, reason))),
+  };
+});
 
 const makeConnect = (config: SuiStreamConfigShape, zstd: ZstdDecompressorShape) =>
-  Effect.fn("SuiStream.connect")(function* (
-    options?: ConnectOptions,
-  ): Effect.fn.Return<SuiStreamSession, SuiStreamError, Scope.Scope> {
-      const apiKey = Redacted.value(config.apiKey);
-      const useQueryKey = shouldUseQueryApiKey(config);
-      const url = buildStreamUrl(config.endpoint, options, useQueryKey ? apiKey : undefined);
-      const safeUrl = buildStreamUrl(config.endpoint, options);
-      const factory = config.webSocketFactory ?? makeDefaultWebSocketFactory(config.authMode);
-      const headers: Readonly<Record<string, string>> =
-        apiKey !== "" && !useQueryKey ? { Authorization: `Bearer ${apiKey}` } : {};
-
-      const ws = yield* Effect.tryPromise({
-        try: async () => factory(url, { headers }),
-        catch: (cause) => {
-          const rawMsg = cause instanceof Error ? cause.message : String(cause);
-          return new SuiStreamConnectionError({
-            message: `failed to create WebSocket connection: ${scrubSecret(rawMsg, apiKey)}`,
-            url: safeUrl,
-            code: extractHttpStatus(cause, rawMsg),
-            cause,
-          });
-        },
-      });
-
-      try {
-        ws.binaryType = "arraybuffer";
-      } catch {
-        // Some custom WebSocket shims expose read-only binaryType.
-      }
-
-      const rawQueue = yield* Queue.unbounded<RawIncoming, SuiStreamError | Cause.Done>();
-      const opened = yield* Deferred.make<void, SuiStreamError>();
-      let isOpen = ws.readyState === WS_OPEN;
-      let intentionalClose = false;
-      let cleanedUp = false;
-
-      const onMessage = (event: WebSocketEventLike) => {
-        if (cleanedUp) return;
-        const data = event?.data;
-        if (typeof data === "string") {
-          Queue.offerUnsafe(rawQueue, { _tag: "Text", text: data });
-          return;
-        }
-        if (data instanceof ArrayBuffer) {
-          Queue.offerUnsafe(rawQueue, { _tag: "Binary", bytes: new Uint8Array(data) });
-          return;
-        }
-        if (ArrayBuffer.isView(data)) {
-          Queue.offerUnsafe(rawQueue, {
-            _tag: "Binary",
-            bytes: new Uint8Array(data.buffer, data.byteOffset, data.byteLength),
-          });
-          return;
-        }
-        if (typeof Blob !== "undefined" && data instanceof Blob) {
-          Queue.offerUnsafe(rawQueue, { _tag: "Blob", blob: data });
-        }
-      };
-
-      const onOpen = () => {
-        isOpen = true;
-        Deferred.doneUnsafe(opened, Exit.void);
-      };
-
-      const onClose = (event: WebSocketEventLike) => {
-        if (intentionalClose || cleanedUp) {
-          Queue.endUnsafe(rawQueue);
-          return;
-        }
-        const info = extractCloseInfo(event);
-        if (!isOpen) {
-          Deferred.doneUnsafe(
-            opened,
-            Exit.fail(
-              new SuiStreamConnectionError({
-                message: `WebSocket closed during handshake (code ${info.code ?? "unknown"}${info.reason ? `: ${info.reason}` : ""})`,
-                url: safeUrl,
-                code: info.code,
-                cause: event,
-              }),
-            ),
-          );
-          return;
-        }
-        const reasonPart = info.reason ? `: ${info.reason}` : "";
-        const codePart = info.code !== undefined ? ` (code ${info.code})` : "";
-        Queue.failCauseUnsafe(
-          rawQueue,
-          Cause.fail(
-            new SuiStreamClosedError({
-              message: `SuiStream WebSocket closed${codePart}${reasonPart}`,
-              code: info.code,
-              reason: info.reason,
-              wasClean: info.wasClean,
-            }),
-          ),
-        );
-      };
-
-      const onError = (event: WebSocketEventLike) => {
-        if (intentionalClose || cleanedUp) return;
-        const rawMsg = extractErrorMessage(event);
-        const scrubbedMsg = scrubSecret(rawMsg, apiKey);
-        const httpStatus = !isOpen ? extractHttpStatus(event, rawMsg) : undefined;
-        const err = new SuiStreamConnectionError({
-          message: isOpen ? scrubbedMsg : `WebSocket handshake failed: ${scrubbedMsg}`,
-          url: safeUrl,
-          code: httpStatus,
-          cause: event,
-        });
-        if (!isOpen) {
-          Deferred.doneUnsafe(opened, Exit.fail(err));
-          return;
-        }
-        Queue.failCauseUnsafe(rawQueue, Cause.fail(err));
-      };
-
-      const cleanupSocket = (code = 1000, reason = "scope closed") => {
-        if (cleanedUp) return;
-        cleanedUp = true;
-        intentionalClose = true;
-        ws.removeEventListener("open", onOpen);
-        ws.removeEventListener("message", onMessage);
-        ws.removeEventListener("close", onClose);
-        ws.removeEventListener("error", onError);
-        Queue.endUnsafe(rawQueue);
-        if (ws.readyState === WS_CONNECTING || ws.readyState === WS_OPEN) {
-          try {
-            ws.close(code, reason);
-          } catch {
-            // ignore close errors during teardown
-          }
-        }
-      };
-
-      // Attach all listeners synchronously before awaiting open so zero frames or close/error events can race.
-      ws.addEventListener("message", onMessage);
-      ws.addEventListener("close", onClose);
-      ws.addEventListener("error", onError);
-
-      // Register scope finalizer BEFORE awaiting open so interruption during handshake still closes the socket.
-      yield* Effect.addFinalizer(() => Effect.sync(() => cleanupSocket(1000, "scope closed")));
-
-      if (ws.readyState === WS_OPEN) {
-        isOpen = true;
-      } else if (ws.readyState === WS_CONNECTING) {
-        ws.addEventListener("open", onOpen);
-        yield* Deferred.await(opened);
-        ws.removeEventListener("open", onOpen);
-      } else {
-        return yield* new SuiStreamConnectionError({
-          message: `WebSocket is not open (readyState=${ws.readyState})`,
-          url: safeUrl,
-        });
-      }
-
-      const sendJson = (payload: Record<string, unknown>): Effect.Effect<void, SuiStreamError> =>
-        Effect.suspend<void, SuiStreamError, never>(() => {
-          if (cleanedUp || intentionalClose || ws.readyState !== WS_OPEN) {
-            return Effect.fail(
-              new SuiStreamClosedError({
-                message: "cannot send control message: SuiStream WebSocket is not open",
-              }),
-            );
-          }
-          return Effect.try({
-            try: () => {
-              ws.send(JSON.stringify(payload));
-            },
-            catch: (cause) =>
-              new SuiStreamConnectionError({
-                message: `failed to send WebSocket control message: ${scrubSecret(cause instanceof Error ? cause.message : String(cause), apiKey)}`,
-                url: safeUrl,
-                cause,
-              }),
-          });
-        });
-
-      const subscribe = (opts: SubscribeOptions): Effect.Effect<void, SuiStreamError> => {
-        const msg: Record<string, unknown> = {
-          op: "subscribe",
-          channels: [...opts.channels],
-        };
-        if (opts.nonEmpty !== undefined) msg.non_empty = opts.nonEmpty;
-        if (opts.authors !== undefined) {
-          msg.authors = opts.authors === null ? null : [...opts.authors];
-        }
-        if (opts.hasEvents !== undefined) msg.has_events = opts.hasEvents;
-        return sendJson(msg);
-      };
-
-      const unsubscribe = (channels?: ReadonlyArray<Channel>): Effect.Effect<void, SuiStreamError> =>
-        sendJson(
-          channels === undefined
-            ? { op: "unsubscribe" }
-            : { op: "unsubscribe", channels: [...channels] },
-        );
-
-      const ping = (id?: string | number): Effect.Effect<void, SuiStreamError> =>
-        sendJson({ op: "ping", id: id ?? Date.now() });
-
-      const close = (code = 1000, reason = "client closed"): Effect.Effect<void> =>
-        Effect.sync(() => cleanupSocket(code, reason));
-
-      // Optional scoped keepalive ping fiber (1x interval cadence). Automatically interrupted when Scope closes.
-      if (config.pingInterval !== undefined) {
-        const interval = Duration.fromInputUnsafe(config.pingInterval);
-        if (Duration.isFinite(interval) && Duration.toMillis(interval) > 0) {
-          yield* Effect.forkScoped(
-            Effect.sleep(interval).pipe(
-              Effect.andThen(Effect.ignore(ping())),
-              Effect.forever,
-            ),
-          );
-        }
-      }
-
-      const failOnServerError = options?.failOnServerError ?? false;
-      const events: Stream.Stream<SuiStreamEvent, SuiStreamError> = Stream.fromQueue(rawQueue).pipe(
-        Stream.mapEffect((raw) => decodeIncoming(raw, zstd, failOnServerError)),
-      );
-
-      return {
-        events,
-        subscribe,
-        unsubscribe,
-        ping,
-        close,
-      } satisfies SuiStreamSession;
+  Effect.fn("SuiStream.connect")(function* (options?: ConnectOptions) {
+    // Each session can close independently, including during an interrupted handshake.
+    const scope = yield* Scope.fork(yield* Effect.scope);
+    return yield* openSession(scope, config, zstd, options).pipe(
+      Scope.provide(scope),
+      Effect.onError((cause) => Scope.close(scope, Exit.failCause(cause))),
+    );
   });
+
+const tagged = Filter.tagged<SuiStreamEvent>();
 
 const makeSuiStream = (config: SuiStreamConfigShape, zstd: ZstdDecompressorShape): SuiStreamShape => {
   const connect = makeConnect(config, zstd);
@@ -449,13 +168,13 @@ const makeSuiStream = (config: SuiStreamConfigShape, zstd: ZstdDecompressorShape
     stream({
       channels: ["certified_checkpoints"],
       failOnServerError: true,
-    }).pipe(Stream.filter((e): e is CertifiedCheckpointEvent => e._tag === "CertifiedCheckpoint"));
+    }).pipe(Stream.filterMap(tagged("CertifiedCheckpoint")));
 
   const executedCheckpoints = (): Stream.Stream<ExecutedCheckpointEvent, SuiStreamError> =>
     stream({
       channels: ["executed_checkpoints"],
       failOnServerError: true,
-    }).pipe(Stream.filter((e): e is ExecutedCheckpointEvent => e._tag === "ExecutedCheckpoint"));
+    }).pipe(Stream.filterMap(tagged("ExecutedCheckpoint")));
 
   const consensusBlocks = (
     filter?: ConsensusFilter,
@@ -465,7 +184,7 @@ const makeSuiStream = (config: SuiStreamConfigShape, zstd: ZstdDecompressorShape
       nonEmpty: filter?.nonEmpty,
       authors: filter?.authors,
       failOnServerError: true,
-    }).pipe(Stream.filter((e): e is ConsensusBatchEvent => e._tag === "ConsensusBatch"));
+    }).pipe(Stream.filterMap(tagged("ConsensusBatch")));
 
   const executedTransactions = (
     filter?: ExecutedTransactionsFilter,
@@ -474,11 +193,12 @@ const makeSuiStream = (config: SuiStreamConfigShape, zstd: ZstdDecompressorShape
       channels: ["executed_transactions"],
       hasEvents: filter?.hasEvents,
       failOnServerError: true,
-    }).pipe(Stream.filter((e): e is ExecutedTxBatchEvent => e._tag === "ExecutedTxBatch"));
+    }).pipe(Stream.filterMap(tagged("ExecutedTxBatch")));
 
   const executedEvents = (): Stream.Stream<ExecutedEventItem, SuiStreamError> =>
     executedTransactions({ hasEvents: true }).pipe(
-      Stream.flatMap((batch) => Stream.fromArray(flattenExecutedEvents(batch))),
+      Stream.map(executedEventItems),
+      Stream.flattenIterable,
     );
 
   return {
@@ -498,14 +218,7 @@ export class SuiStream extends Context.Service<SuiStream, SuiStreamShape>()(
 ) {
   /** Composable layer requiring `SuiStreamConfig` and `ZstdDecompressor`. */
   static readonly layer: Layer.Layer<SuiStream, never, SuiStreamConfig | ZstdDecompressor> =
-    Layer.effect(
-      SuiStream,
-      Effect.gen(function* () {
-        const config = yield* SuiStreamConfig;
-        const zstd = yield* ZstdDecompressor;
-        return makeSuiStream(config, zstd);
-      }),
-    );
+    Layer.effect(SuiStream, Effect.zipWith(SuiStreamConfig, ZstdDecompressor, makeSuiStream));
 
   /**
    * Platform-composed layer deriving `SuiStreamConfig` from shared `MiraiCloudConfig`
@@ -518,10 +231,7 @@ export class SuiStream extends Context.Service<SuiStream, SuiStreamShape>()(
 
   /** Standalone batteries-included layer with `SuiStreamConfig` and `ZstdDecompressor.layerNative`. */
   static readonly layerLive = (config: SuiStreamConfigInput): Layer.Layer<SuiStream> =>
-    SuiStream.layer.pipe(
-      Layer.provide(SuiStreamConfig.layer(config)),
-      Layer.provide(ZstdDecompressor.layerNative),
-    );
+    SuiStream.layer.pipe(Layer.provide([SuiStreamConfig.layer(config), ZstdDecompressor.layerNative]));
 }
 
 // Re-export helpers for direct functional usage alongside `SuiStream.layer` / `SuiStream.layerLive`.

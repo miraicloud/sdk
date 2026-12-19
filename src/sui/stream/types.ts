@@ -4,7 +4,7 @@
  */
 
 import type { GrpcTypes } from "@mysten/sui/grpc";
-import type { Schedule } from "effect";
+import { type Schedule, Schema } from "effect";
 import type { SignedBlock } from "./bcs.js";
 import type { SuiStreamError } from "./errors.js";
 
@@ -38,11 +38,7 @@ export type Channel = (typeof ALL_CHANNELS)[number];
 
 export type CheckpointChannel = "certified_checkpoints" | "executed_checkpoints";
 
-export const isChannel = (value: unknown): value is Channel =>
-  value === "certified_checkpoints" ||
-  value === "executed_checkpoints" ||
-  value === "consensus_blocks" ||
-  value === "executed_transactions";
+export const isChannel: (value: unknown) => value is Channel = Schema.is(Schema.Literals(ALL_CHANNELS));
 
 /** Server acknowledgment emitted after initial `?channels=...`, `subscribe`, or `unsubscribe`. */
 export interface SubscribedEvent {

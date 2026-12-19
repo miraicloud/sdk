@@ -1,5 +1,5 @@
 /**
- * Zero-dependency canonical BCS decoder for Sui Mysticeti consensus `SignedBlock`
+ * Canonical BCS decoder for Sui Mysticeti consensus `SignedBlock`
  * (`Block::V1`, `Block::V2`, `Block::V3`).
  *
  * Byte-for-byte layout verified against `consensus/core/src/block.rs`:
@@ -10,11 +10,15 @@
  * - `BlockV3`: inserts `transaction_votes(Vec<BlockTransactionVotes>)` + `transaction_votes_cutoff_round(u32)` before `commit_votes`
  */
 
-import { Effect } from "effect";
+import { Effect, Iterable, Result, Schema } from "effect";
+import { Hex } from "effect/encoding";
 import { SuiStreamDecodeError } from "./errors.js";
 
+const BlockVariant = Schema.Literals([0, 1, 2]).transform(["V1", "V2", "V3"]);
+const decodeBlockVariant = Schema.decodeUnknownResult(BlockVariant);
+
 /** Mysticeti consensus `Block` enum variant. */
-export type BlockVersion = "V1" | "V2" | "V3";
+export type BlockVersion = typeof BlockVariant.Type;
 
 /** Reference to a block in the Mysticeti DAG (`consensus_types::block::BlockRef`). */
 export interface BlockRef {
@@ -71,215 +75,144 @@ export interface SignedBlock {
   readonly rawBcs: Uint8Array;
 }
 
-const HEX = "0123456789abcdef";
+/** Lowercase hex string encoding of a byte slice. */
+export const bytesToHex: (bytes: Uint8Array) => string = Hex.encode;
 
-/** Lowercase hex string encoding of a byte slice (zero external deps). */
-export const bytesToHex = (bytes: Uint8Array): string => {
-  let out = "";
-  for (let i = 0; i < bytes.byteLength; i++) {
-    const b = bytes[i]!;
-    out += HEX[b >>> 4]! + HEX[b & 0x0f]!;
-  }
-  return out;
-};
+type Decoded<A> = Result.Result<A, Error>;
 
-class BcsReader {
-  private readonly view: DataView;
-  private offset = 0;
+const invalid = (message: string) => Result.fail(new Error(message));
 
-  constructor(private readonly bytes: Uint8Array) {
-    this.view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  }
+// The BCS layout and canonical ULEB128 rules are specific to Sui. Keep the
+// cursor local to one parse, shared by the synchronous and Effect entry points.
+const parseSignedBlock = (rawBcs: Uint8Array): Decoded<SignedBlock> =>
+  Result.gen(function* () {
+    let offset = 0;
+    const remaining = () => rawBcs.byteLength - offset;
 
-  get remaining(): number {
-    return this.bytes.byteLength - this.offset;
-  }
+    const read = <A>(size: number, label: string, decode: (start: number) => A): Decoded<A> => {
+      if (size > remaining()) {
+        return invalid(
+          `BCS truncated while reading ${label}: need ${size} bytes at offset ${offset}, have ${remaining()}`,
+        );
+      }
+      const value = decode(offset);
+      offset += size;
+      return Result.succeed(value);
+    };
 
-  get position(): number {
-    return this.offset;
-  }
+    const uleb128 = (): Decoded<number> => {
+      let value = 0;
+      for (let shift = 0; shift <= 28; shift += 7) {
+        if (remaining() === 0) return invalid(`truncated BCS ULEB128 at offset ${offset}`);
+        const byte = rawBcs[offset++]!;
+        if (shift === 28 && byte > 0x0f) return invalid(`BCS ULEB128 u32 overflow at offset ${offset - 1}`);
+        if (shift > 0 && byte === 0)
+          return invalid(`non-canonical BCS ULEB128 encoding at offset ${offset - 1}`);
+        value |= (byte & 0x7f) << shift;
+        if (byte < 0x80) return Result.succeed(value >>> 0);
+      }
+      return invalid("BCS ULEB128 exceeds 5 bytes");
+    };
 
-  private ensure(n: number, label: string): void {
-    if (n < 0 || this.offset + n > this.bytes.byteLength) {
-      throw new Error(
-        `BCS truncated while reading ${label}: need ${n} bytes at offset ${this.offset}, have ${this.remaining}`,
+    const variant = yield* uleb128();
+    const version = yield* Result.mapError(
+      decodeBlockVariant(variant),
+      () => new Error(`unsupported consensus Block BCS variant ${variant}`),
+    );
+
+    const view = new DataView(rawBcs.buffer, rawBcs.byteOffset, rawBcs.byteLength);
+    const u16 = () => read(2, "u16", (start) => view.getUint16(start, true));
+    const u32 = () => read(4, "u32", (start) => view.getUint32(start, true));
+    const u64 = () => read(8, "u64", (start) => view.getBigUint64(start, true));
+    const fixed = (size: number, label: string) =>
+      read(size, label, (start) => rawBcs.slice(start, start + size));
+    const bytes = (label: string) => Result.flatMap(uleb128(), (size) => fixed(size, label));
+
+    const vector = <A>(label: string, item: () => Decoded<A>): Decoded<ReadonlyArray<A>> =>
+      Result.flatMap(uleb128(), (length) => {
+        // Every vector element in this layout consumes at least one byte.
+        if (length > remaining()) {
+          return invalid(
+            `BCS vector "${label}" length ${length} exceeds remaining ${remaining()} bytes at offset ${offset}`,
+          );
+        }
+        return Result.all(Iterable.take(Iterable.makeBy(item), length));
+      });
+
+    const blockRef = (): Decoded<BlockRef> =>
+      Result.gen(function* () {
+        const round = yield* u32();
+        const author = yield* u32();
+        const digest = yield* fixed(32, "BlockDigest");
+        return { round, author, digest, digestHex: bytesToHex(digest) };
+      });
+
+    const transaction = (): Decoded<ConsensusTransaction> =>
+      Result.map(bytes("Transaction.data"), (data) => ({ data }));
+
+    const votes = (): Decoded<BlockTransactionVotes> =>
+      Result.gen(function* () {
+        return {
+          blockRef: yield* blockRef(),
+          rejects: yield* vector("BlockTransactionVotes.rejects", u16),
+        };
+      });
+
+    const commitVote = (): Decoded<CommitVote> =>
+      Result.gen(function* () {
+        const index = yield* u32();
+        const digest = yield* fixed(32, "CommitDigest");
+        return { index, digest, digestHex: bytesToHex(digest) };
+      });
+
+    const report = (): Decoded<MisbehaviorReport> =>
+      Result.gen(function* () {
+        const target = yield* u32();
+        const proof = yield* uleb128();
+        if (proof !== 0) return yield* invalid(`unsupported MisbehaviorProof BCS variant ${proof}`);
+        return { target, proof: { _tag: "InvalidBlock" as const, blockRef: yield* blockRef() } };
+      });
+
+    const block = {
+      version,
+      epoch: yield* u64(),
+      round: yield* u32(),
+      author: yield* u32(),
+      timestampMs: yield* u64(),
+      ancestors: yield* vector("ancestors", blockRef),
+      transactions: yield* vector("transactions", transaction),
+      transactionVotes: version === "V1" ? [] : yield* vector("transaction_votes", votes),
+      transactionVotesCutoffRound: version === "V3" ? yield* u32() : 0,
+      commitVotes: yield* vector("commit_votes", commitVote),
+      misbehaviorReports: yield* vector("misbehavior_reports", report),
+      signature: yield* bytes("SignedBlock.signature"),
+      rawBcs,
+    };
+    if (remaining() !== 0) {
+      return yield* invalid(
+        `trailing ${remaining()} byte(s) after SignedBlock BCS payload (read ${offset} of ${rawBcs.byteLength})`,
       );
     }
-  }
-
-  readU16(): number {
-    this.ensure(2, "u16");
-    const v = this.view.getUint16(this.offset, true);
-    this.offset += 2;
-    return v;
-  }
-
-  readU32(): number {
-    this.ensure(4, "u32");
-    const v = this.view.getUint32(this.offset, true);
-    this.offset += 4;
-    return v;
-  }
-
-  readU64(): bigint {
-    this.ensure(8, "u64");
-    const v = this.view.getBigUint64(this.offset, true);
-    this.offset += 8;
-    return v;
-  }
-
-  readFixedBytes(len: number, label: string): Uint8Array {
-    this.ensure(len, label);
-    const slice = this.bytes.slice(this.offset, this.offset + len);
-    this.offset += len;
-    return slice;
-  }
-
-  /** Canonical BCS ULEB128 u32 (at most 5 bytes, rejects non-canonical trailing zeros and overflow). */
-  readUleb128(): number {
-    let value = 0;
-    let shift = 0;
-    for (let byteIdx = 0; byteIdx < 5; byteIdx++) {
-      if (this.offset >= this.bytes.byteLength) {
-        throw new Error(`truncated BCS ULEB128 at offset ${this.offset}`);
-      }
-      const b = this.bytes[this.offset++]!;
-      if (byteIdx === 4 && b > 0x0f) {
-        throw new Error(`BCS ULEB128 u32 overflow at offset ${this.offset - 1}`);
-      }
-      if (byteIdx > 0 && b === 0) {
-        throw new Error(`non-canonical BCS ULEB128 encoding at offset ${this.offset - 1}`);
-      }
-      value = (value | ((b & 0x7f) << shift)) >>> 0;
-      if (b < 0x80) {
-        return value;
-      }
-      shift += 7;
-    }
-    throw new Error("BCS ULEB128 exceeds 5 bytes");
-  }
-
-  readBytes(label: string): Uint8Array {
-    const len = this.readUleb128();
-    return this.readFixedBytes(len, label);
-  }
-
-  readVec<T>(label: string, readItem: () => T): T[] {
-    const len = this.readUleb128();
-    if (len > this.remaining && len > 0) {
-      // Every non-ZST BCS element consumes at least 1 byte.
-      throw new Error(
-        `BCS vector "${label}" length ${len} exceeds remaining ${this.remaining} bytes at offset ${this.offset}`,
-      );
-    }
-    const items = new Array<T>(len);
-    for (let i = 0; i < len; i++) {
-      items[i] = readItem();
-    }
-    return items;
-  }
-}
-
-const readBlockRef = (r: BcsReader): BlockRef => {
-  const round = r.readU32();
-  const author = r.readU32();
-  const digest = r.readFixedBytes(32, "BlockDigest");
-  return { round, author, digest, digestHex: bytesToHex(digest) };
-};
-
-const readTransaction = (r: BcsReader): ConsensusTransaction => ({
-  data: r.readBytes("Transaction.data"),
-});
-
-const readBlockTransactionVotes = (r: BcsReader): BlockTransactionVotes => {
-  const blockRef = readBlockRef(r);
-  const rejects = r.readVec("BlockTransactionVotes.rejects", () => r.readU16());
-  return { blockRef, rejects };
-};
-
-const readCommitVote = (r: BcsReader): CommitVote => {
-  const index = r.readU32();
-  const digest = r.readFixedBytes(32, "CommitDigest");
-  return { index, digest, digestHex: bytesToHex(digest) };
-};
-
-const readMisbehaviorReport = (r: BcsReader): MisbehaviorReport => {
-  const target = r.readU32();
-  const variant = r.readUleb128();
-  if (variant !== 0) {
-    throw new Error(`unsupported MisbehaviorProof BCS variant ${variant}`);
-  }
-  const blockRef = readBlockRef(r);
-  return {
-    target,
-    proof: { _tag: "InvalidBlock", blockRef },
-  };
-};
+    return block;
+  });
 
 /** Synchronous BCS decode of a canonical Mysticeti `SignedBlock` (throws on invalid BCS). */
-export const decodeSignedBlockSync = (rawBcs: Uint8Array): SignedBlock => {
-  const r = new BcsReader(rawBcs);
-  const variant = r.readUleb128();
-  let version: BlockVersion;
-  if (variant === 0) version = "V1";
-  else if (variant === 1) version = "V2";
-  else if (variant === 2) version = "V3";
-  else throw new Error(`unsupported consensus Block BCS variant ${variant}`);
+export const decodeSignedBlockSync = (rawBcs: Uint8Array): SignedBlock =>
+  Result.getOrThrow(parseSignedBlock(rawBcs));
 
-  const epoch = r.readU64();
-  const round = r.readU32();
-  const author = r.readU32();
-  const timestampMs = r.readU64();
-  const ancestors = r.readVec("ancestors", () => readBlockRef(r));
-  const transactions = r.readVec("transactions", () => readTransaction(r));
-
-  let transactionVotes: ReadonlyArray<BlockTransactionVotes> = [];
-  let transactionVotesCutoffRound = 0;
-
-  if (version === "V2" || version === "V3") {
-    transactionVotes = r.readVec("transaction_votes", () => readBlockTransactionVotes(r));
-  }
-  if (version === "V3") {
-    transactionVotesCutoffRound = r.readU32();
-  }
-
-  const commitVotes = r.readVec("commit_votes", () => readCommitVote(r));
-  const misbehaviorReports = r.readVec("misbehavior_reports", () => readMisbehaviorReport(r));
-  const signature = r.readBytes("SignedBlock.signature");
-
-  if (r.remaining !== 0) {
-    throw new Error(`trailing ${r.remaining} byte(s) after SignedBlock BCS payload (read ${r.position} of ${rawBcs.byteLength})`);
-  }
-
-  return {
-    version,
-    epoch,
-    round,
-    author,
-    timestampMs,
-    ancestors,
-    transactions,
-    transactionVotes,
-    transactionVotesCutoffRound,
-    commitVotes,
-    misbehaviorReports,
-    signature,
-    rawBcs,
-  };
-};
-
-/** Effect-wrapped BCS decode of a canonical Mysticeti `SignedBlock`. */
+/** Effectful BCS decode of a canonical Mysticeti `SignedBlock`. */
 export const decodeSignedBlock = (
   rawBcs: Uint8Array,
   channel = "consensus_blocks",
 ): Effect.Effect<SignedBlock, SuiStreamDecodeError> =>
-  Effect.try({
-    try: () => decodeSignedBlockSync(rawBcs),
-    catch: (cause) =>
-      new SuiStreamDecodeError({
-        message: `failed to decode consensus SignedBlock BCS: ${cause instanceof Error ? cause.message : String(cause)}`,
-        channel,
-        format: "bcs",
-        cause,
-      }),
-  });
+  Effect.suspend(() => Effect.fromResult(parseSignedBlock(rawBcs))).pipe(
+    Effect.mapError(
+      (cause) =>
+        new SuiStreamDecodeError({
+          message: `failed to decode consensus SignedBlock BCS: ${cause.message}`,
+          channel,
+          format: "bcs",
+          cause,
+        }),
+    ),
+  );

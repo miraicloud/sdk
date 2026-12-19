@@ -143,6 +143,41 @@ describe("Shared ZstdDecompressor & MiraiCloud.layer integration", () => {
     }
   });
 
+  test("custom zstd decoders run lazily and preserve typed failures from async plugins", async () => {
+    const bytes = new Uint8Array([1, 2]);
+    let calls = 0;
+    const decoder = Effect.runSync(
+      Effect.service(ZstdDecompressor).pipe(
+        Effect.provide(
+          ZstdDecompressor.layerCustom((input) => {
+            calls++;
+            return input;
+          }),
+        ),
+      ),
+    );
+    const decode = decoder.decompress(bytes);
+    expect(calls).toBe(0);
+    expect(Effect.runSync(decode)).toBe(bytes);
+    expect(Effect.runSync(decode)).toBe(bytes);
+    expect(calls).toBe(2);
+
+    const cause = new Error("decoder failed");
+    const error = await Effect.runPromise(
+      ZstdDecompressor.use((z) => z.decompress(bytes, "custom")).pipe(
+        Effect.provide(
+          ZstdDecompressor.layerCustom(async () => {
+            throw cause;
+          }),
+        ),
+        Effect.flip,
+      ),
+    );
+    expect(error).toBeInstanceOf(ZstdError);
+    expect(error.context).toBe("custom");
+    expect(error.cause).toBe(cause);
+  });
+
   test("MiraiCloud.layer provides MiraiCloudConfig, ZstdDecompressor, and SuiStream wired to baseUrl", async () => {
     const seenPaths: string[] = [];
     const seenAuth: (string | null)[] = [];

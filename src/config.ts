@@ -3,7 +3,7 @@
  * base URL helpers used across all chains and services in `@miraicloud/sdk`.
  */
 
-import { Context, Layer, type Redacted } from "effect";
+import { Context, flow, Layer, type Redacted, String } from "effect";
 
 /** Default production HTTP base URL for MiraiCloud APIs. */
 export const DEFAULT_BASE_URL = "https://api.mirai.cloud";
@@ -11,22 +11,17 @@ export const DEFAULT_BASE_URL = "https://api.mirai.cloud";
 /** Default production WebSocket base URL for MiraiCloud streaming APIs. */
 export const DEFAULT_WS_BASE_URL = "wss://api.mirai.cloud";
 
-const trimTrailingSlashes = (url: string): string => url.replace(/\/+$/, "");
+const trimTrailingSlashes = String.replace(/\/+$/, "");
 
 /**
  * Derive a WebSocket base URL (`wss://` / `ws://`) from an HTTP(S) or WS(S)
  * base URL, stripping any trailing slashes.
  */
-export const deriveWsBaseUrl = (baseUrl: string): string => {
-  const trimmed = trimTrailingSlashes(baseUrl);
-  if (/^https:\/\//i.test(trimmed)) {
-    return `wss://${trimmed.slice("https://".length)}`;
-  }
-  if (/^http:\/\//i.test(trimmed)) {
-    return `ws://${trimmed.slice("http://".length)}`;
-  }
-  return trimmed;
-};
+export const deriveWsBaseUrl: (baseUrl: string) => string = flow(
+  trimTrailingSlashes,
+  String.replace(/^https:\/\//i, "wss://"),
+  String.replace(/^http:\/\//i, "ws://"),
+);
 
 /** Runtime platform configuration held by the `MiraiCloudConfig` Effect service. */
 export interface MiraiCloudConfigShape {

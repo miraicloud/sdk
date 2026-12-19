@@ -3,8 +3,9 @@
  * builder, and default exponential-backoff-with-jitter reconnect `Schedule`.
  */
 
-import { Context, Duration, Effect, Layer, Redacted, Schedule } from "effect";
+import { Context, type Duration, Effect, Layer, type Redacted, Result, Schedule } from "effect";
 import { DEFAULT_WS_BASE_URL, MiraiCloudConfig } from "../../config.js";
+import { streamUrl } from "./control.js";
 import { isRetryableError, type SuiStreamError } from "./errors.js";
 import type { ConnectOptions } from "./types.js";
 
@@ -87,16 +88,20 @@ export interface SuiStreamConfigOverrides {
   readonly webSocketFactory?: WebSocketFactory | undefined;
 }
 
+// Capping before jitter keeps long-running retries staggered. Capping again
+// afterwards keeps positive jitter within the advertised maximum.
+const retryLimit = Schedule.spaced("30 seconds");
+const backoff = Schedule.min([Schedule.exponential("250 millis"), retryLimit]);
+
 /**
  * Default reconnect schedule: exponential backoff starting at 250ms (factor 2),
  * capped at 30 seconds, jittered, retrying only transient transport/close errors
  * (never retrying terminal auth/quota close codes `4401`, `4403`, `4429`).
  */
 export const defaultReconnectSchedule: Schedule.Schedule<Duration.Duration, SuiStreamError> =
-  Schedule.exponential(Duration.millis(250), 2).pipe(
-    Schedule.modifyDelay(({ duration }) => Effect.succeed(Duration.min(duration, Duration.seconds(30)))),
-    Schedule.jittered,
-    Schedule.while(({ input }: { readonly input: SuiStreamError }) => isRetryableError(input)),
+  Schedule.min([Schedule.jittered(backoff), retryLimit]).pipe(
+    Schedule.setInputType<SuiStreamError>(),
+    Schedule.while(({ input }) => isRetryableError(input)),
   );
 
 const isServerRuntime = (): boolean => {
@@ -117,32 +122,17 @@ export const buildStreamUrl = (
   endpoint: string,
   options?: ConnectOptions,
   queryApiKey?: string,
-): string => {
-  const url = new URL(endpoint);
-  if (options?.channels !== undefined) {
-    url.searchParams.set("channels", options.channels.join(","));
-  }
-  if (options?.nonEmpty === true) {
-    url.searchParams.set("non_empty", "1");
-  }
-  if (options?.authors !== undefined && options.authors.length > 0) {
-    url.searchParams.set("authors", options.authors.join(","));
-  }
-  if (options?.hasEvents === true) {
-    url.searchParams.set("has_events", "1");
-  }
-  if (queryApiKey !== undefined && queryApiKey !== "") {
-    url.searchParams.set("api_key", queryApiKey);
-  }
-  return url.toString();
-};
+): string => Result.getOrThrow(streamUrl(endpoint, options, queryApiKey)).href;
+
+// SDK factories can accept headers even when the browser's WebSocket cannot.
+const useQueryAuth = (mode: AuthMode = "auto", customFactory = false) =>
+  mode === "query" || (mode === "auto" && !customFactory && !isServerRuntime());
 
 /** Default platform WebSocket factory (uses `{ headers }` in Bun/Node, query fallback in browsers). */
 export const makeDefaultWebSocketFactory =
   (authMode: AuthMode = "auto"): WebSocketFactory =>
   (url, { headers }) => {
-    const useHeaders = authMode === "header" || (authMode === "auto" && isServerRuntime());
-    if (useHeaders) {
+    if (!useQueryAuth(authMode)) {
       const WsCtor = WebSocket as unknown as new (
         url: string,
         init?: { readonly headers?: Readonly<Record<string, string>> },
@@ -153,14 +143,8 @@ export const makeDefaultWebSocketFactory =
   };
 
 /** Resolve whether `api_key` must be placed on the query string for the active config. */
-export const shouldUseQueryApiKey = (config: SuiStreamConfigShape): boolean => {
-  const mode = config.authMode ?? "auto";
-  if (mode === "query") return true;
-  if (mode === "header") return false;
-  // In "auto" mode, custom factories receive headers cleanly; only browser native WebSocket needs ?api_key=.
-  if (config.webSocketFactory !== undefined) return false;
-  return !isServerRuntime();
-};
+export const shouldUseQueryApiKey = (config: SuiStreamConfigShape): boolean =>
+  useQueryAuth(config.authMode, config.webSocketFactory !== undefined);
 
 /** Effect v4 service tag for `SuiStream` configuration. */
 export class SuiStreamConfig extends Context.Service<SuiStreamConfig, SuiStreamConfigShape>()(
@@ -168,12 +152,8 @@ export class SuiStreamConfig extends Context.Service<SuiStreamConfig, SuiStreamC
 ) {
   static readonly layer = (input: SuiStreamConfigInput): Layer.Layer<SuiStreamConfig> =>
     Layer.succeed(SuiStreamConfig, {
+      ...input,
       endpoint: input.endpoint ?? DEFAULT_SUI_STREAM_ENDPOINT,
-      apiKey: input.apiKey,
-      authMode: input.authMode,
-      reconnectSchedule: input.reconnectSchedule,
-      pingInterval: input.pingInterval,
-      webSocketFactory: input.webSocketFactory,
     });
 
   /**
@@ -185,16 +165,10 @@ export class SuiStreamConfig extends Context.Service<SuiStreamConfig, SuiStreamC
   ): Layer.Layer<SuiStreamConfig, never, MiraiCloudConfig> =>
     Layer.effect(
       SuiStreamConfig,
-      Effect.gen(function* () {
-        const platform = yield* MiraiCloudConfig;
-        return {
-          endpoint: overrides?.endpoint ?? `${platform.wsBaseUrl}${DEFAULT_SUI_STREAM_PATH}`,
-          apiKey: platform.apiKey,
-          authMode: overrides?.authMode,
-          reconnectSchedule: overrides?.reconnectSchedule,
-          pingInterval: overrides?.pingInterval,
-          webSocketFactory: overrides?.webSocketFactory,
-        };
-      }),
+      Effect.map(MiraiCloudConfig, (platform) => ({
+        ...overrides,
+        endpoint: overrides?.endpoint ?? `${platform.wsBaseUrl}${DEFAULT_SUI_STREAM_PATH}`,
+        apiKey: platform.apiKey,
+      })),
     );
 }

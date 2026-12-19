@@ -52,6 +52,5 @@ export const MiraiCloud = {
   },
 
   /** Alias for `MiraiCloudConfig.layer(config)`. */
-  layerConfig: (config: MiraiCloudConfigInput): Layer.Layer<MiraiCloudConfig> =>
-    MiraiCloudConfig.layer(config),
+  layerConfig: MiraiCloudConfig.layer,
 } as const;

@@ -97,6 +97,14 @@ const events = sui.executedEvents().pipe(
 );
 ```
 
+### Effect services and errors
+
+To inject a WebSocket implementation, provide `Socket.WebSocketConstructor` from `effect/socket` to the Effect program running `connect` or consuming the stream. An explicit `webSocketFactory` takes precedence. With neither configured, the SDK uses the runtime's WebSocket.
+
+Set `authMode: "query"` when using `Socket.layerWebSocketConstructorGlobal` on Bun or Node.js. This layer rejects custom headers.
+
+For authenticated connections the SDK wraps the underlying `SuiStreamConnectionError.cause` in `Redacted` because transport errors can contain credentials. Use the error's `code` and `message` for logging.
+
 ### Subpath Exports
 
 - `@miraicloud/sdk` — `MiraiCloud`, `MiraiCloudConfig`, `DEFAULT_BASE_URL`, `DEFAULT_WS_BASE_URL`, `deriveWsBaseUrl`, `ZstdDecompressor`, `ZstdError`, `Sui` namespace, and `SuiStream` convenience re-export.
